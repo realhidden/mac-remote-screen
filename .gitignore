@@ -1,0 +1,45 @@
+target/
+.DS_Store
+*.img
+# mkimage writes a 1 GB .new next to the image while assembling it; a
+# "git add -A" during a build sweeps it in and GitHub rejects the push at
+# 100 MB, after the commit already exists locally.
+*.img.new
+build/
+server/.build/
+server/.x264/
+*.iso
+*.part
+
+# WiFi credentials for the appliance USB dongle
+
+# Downloaded / extracted upstream artifacts
+# Linux sources the b43 port is compared against
+/linux-*/
+image/kernel/
+image/userspace/modules/
+image/netbsd/*.tar.xz
+image/netbsd/netbsd-GENERIC
+image/netbsd/netbsd-GENERIC.gz
+
+# Experimental efiboot builds (only the committed *-nocfg-v.efi are used)
+
+# SSH keys baked into the appliance image (public keys only, but still
+# machine-specific; keep them out of the repo like wifi.conf)
+
+# Stray SwiftPM output if swift build is ever run from the repo root
+/.build/
+
+# Appliance build inputs that are machine-specific (see image/netbsd/storm/README.md)
+image/netbsd/storm/wifi.conf
+image/netbsd/storm/ssh_authorized_keys
+image/netbsd/storm/out/
+
+.claude/settings.local.json
+
+# Apple's camera firmware: driver/firmware/fthd/fetch.sh gets it
+driver/firmware/fthd/*.bin
+driver/firmware/fthd/*.dat
+
+# What tools/publish.py must not find in the public tree
+tools/private.txt

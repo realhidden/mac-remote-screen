@@ -1,0 +1,264 @@
+#!/bin/sh
+# macRemoteScreen appliance init.
+#
+# Replaces NetBSD's rc(8) and its rc.d services entirely: rcorder, ~60 service
+# scripts and their forks were most of the userland boot time, and an appliance
+# needs about six things. init(8) runs this once at boot and then idles; every
+# long-running piece is started here and supervised below.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin
+export PATH
+umask 022
+
+# Boot timing: a mark in the kernel's trace (hw.mrs.boottrace, TSC since power-on).
+mark() { sysctl -w hw.mrs.mark="$1" >/dev/null 2>&1; }
+mark "rc: start"
+
+# No IBRS (Spectre v2): NetBSD leaves it on while a CPU thread sleeps, and that halves the speed
+# of the other thread on the core. An Air decoded at 1.2 GHz instead of 2.4. Nothing but our own
+# programs runs here. (The node exists on Intel CPUs with that microcode only.)
+sysctl -w machdep.spectre_v2.hwmitigated=0 >/dev/null 2>&1
+
+debug_tty=
+[ -r /etc/mrs.conf ] && . /etc/mrs.conf
+log() {
+    echo "[MRS] $*" >/dev/console
+    [ -n "$debug_tty" ] && echo "[MRS] $*" >"$debug_tty"
+    echo "$*" >>/var/log/mrs.log 2>/dev/null
+}
+
+# The kernel mounted / read-only. Make it writable (for the WiFi config and
+# the entropy seed) and put everything chatty on tmpfs so the stick is not worn.
+# Check it first: the appliance gets switched off, not shut down, and an unclean root made
+# writable as it was panicked at the next file creation (iBook G4: "ffs_newvnode: dup alloc"
+# on dhcpcd's lease). -p does nothing on a clean filesystem; -y if preening is not enough.
+rdev=$(sysctl -n kern.root_device) rpart=$(sysctl -n kern.root_partition 2>/dev/null)
+case "$rdev" in dk*) ;; *) rdev=$rdev$(printf "\\$(printf %o $(( 97 + ${rpart:-0} )))") ;; esac
+[ "${rdev#md}" != "$rdev" ] ||    # in memory, started over the network: always new
+fsck_ffs -p "/dev/r$rdev" >/dev/console 2>&1 || fsck_ffs -y "/dev/r$rdev" >/dev/console 2>&1
+rootcheck=$?
+# Only spin down ATA disks when the root is on sd (USB). A dk wedge
+# can also live on wd, so leave ATA alone if its parent is unknown.
+usbroot=0
+case "$rdev" in
+    sd[0-9]*) usbroot=1 ;;
+    dk[0-9]*) dmesg | grep -Eq "$rdev at sd[0-9]+[ :]" && usbroot=1 ;;
+esac
+
+# An APM stick's root is a wedge (dk1) of type Apple_UNIX_SVR2, which mount takes for sysv
+# and fstab's ROOT.a does not name: say the device and the type.
+mount -u -w / 2>/dev/null || mount -u -w -t ffs "/dev/$rdev" / 2>/dev/null || rootro=1
+mount_tmpfs -s 4m tmpfs /var/run
+mount_tmpfs -s 8m tmpfs /var/log
+mount_tmpfs -s 16m tmpfs /tmp
+mount_tmpfs -s 4m tmpfs /var/tmp
+log "rc: filesystems up${rootro:+ (/ stays read-only)}"
+mark "rc: filesystems up"
+
+# Lid and power button events: powerd runs /etc/powerd/scripts/<event> (the lid script
+# tells mrsd to sleep). Before mrsd, so a lid closed at boot is seen.
+echo open >/var/run/mrs-lid
+if [ "$usbroot" = 1 ]; then
+    for d in wd0 wd1; do
+        atactl $d standby >/dev/null 2>&1 && log "power: $d (internal disk) in standby"
+    done
+fi
+[ -x /usr/sbin/powerd ] && powerd
+
+# WiFi, ssh key and firmware the Mac app left on the stick (client/src/setup.rs). Not for an
+# installed system: what it has came along when it was installed.
+if [ "$usbroot" = 1 ]; then
+    case "$rdev" in dk*) stick=$(dmesg | sed -n "s/^.*$rdev at \(sd[0-9]*\)[ :].*/\1/p" | tail -1) ;; *) stick=${rdev%?} ;; esac
+    msg=$(/usr/local/bin/mrsd --setup "$stick" 2>&1)
+    [ -n "$msg" ] && log "$msg"
+fi
+
+# Appliance settings, all optional: server=host:port, ip=, mask=, wifi_ssid=,
+# wifi_psk=, sshd=1, debug_tty=/dev/dty00, suspend=0 (lid close: soft sleep only, no S3),
+# watchdog=0 (when the picture is stuck for a minute, do not stop and show where).
+server= ip= mask=255.255.255.0 sshd=0 selftest=0 tailscale_authkey= suspend=1 watchdog=1
+[ -r /etc/mrs.conf ] && . /etc/mrs.conf
+
+
+# The client comes first: it draws the boot screen, so the screen has something
+# on it as early as possible. Everything below happens behind it.
+# The client, forever. Exit status 3 means another copy already holds the
+# display, so back off instead of spinning.
+# radeonfb (PowerPC Radeons) leaves the card reading its pixel words little-endian, which
+# the framebuffer info cannot say (see PixelFormat::le_words in the client).
+dmesg | grep -q 'wsdisplay0 at radeonfb' && export MRS_FB_LE=1
+(
+    # The end of this script hangs up on everything it started; mrsd died of it and began again.
+    trap '' HUP
+    while :; do
+        # A dead mrsd can leave its dns-sd advertiser behind, still advertising a screen that no
+        # longer answers. Clear it before the next mrsd registers its own.
+        pkill -x dns-sd 2>/dev/null
+        out=${debug_tty:-/var/log/mrsd.log}
+        MRS_USB_ROOT=$usbroot MRS_SUSPEND=$suspend MRS_WATCHDOG=$watchdog /usr/local/bin/mrsd --display fb ${server:+--server "$server"} >>"$out" 2>&1
+        # 3: another copy holds the display. 4: the lid stayed closed; S3, then a fresh mrsd.
+        case $? in
+        3) sleep 30 ;;
+        4) sh /etc/mrs-sleep ;;
+        *) sleep 1 ;;
+        esac
+    done
+) &
+mark "rc: mrsd launched"
+
+
+hostname mrs
+ifconfig lo0 inet 127.0.0.1 up
+
+# TCP tuned for one fat, long-lived video stream (see docs/PERFORMANCE.md).
+sysctl -w kern.sbmax=4194304 net.inet.tcp.sendbuf_auto=1 net.inet.tcp.recvbuf_auto=1 \
+    net.inet.tcp.sendspace=1048576 net.inet.tcp.recvspace=1048576 \
+    net.inet.tcp.sendbuf_max=4194304 net.inet.tcp.recvbuf_max=4194304 \
+    net.inet.tcp.sendbuf_inc=262144 net.inet.tcp.recvbuf_inc=262144 \
+    net.inet.ip.ifq.maxlen=4096 net.inet.tcp.congctl.selected=cubic >/dev/null 2>&1
+# A slow screen answers a picture after 25 ms, and by then the Mac has sent the end of it again.
+[ "$(sysctl -n hw.machine)" = macppc ] && sysctl -w net.inet.tcp.ack_on_push=1 >/dev/null 2>&1
+# No IPv4 duplicate address detection: a DHCP address stayed tentative (unusable) for 5 s.
+sysctl -w net.inet.ip.dad_count=0 >/dev/null 2>&1
+
+# Bonjour: mdnsd answers dns-sd(1), which is how mrsd finds the Mac. It binds a
+# socket in /var/run/mdnsd, a directory the stock rc.d script creates and ours,
+# on a fresh tmpfs, has to.
+mkdir -p /var/run/mdnsd
+mdnsd >/dev/null 2>&1
+
+# selftest=1 (MRS_SELFTEST=1 at build time): prove mdnsd and dns-sd work on this
+# image by registering a service on this machine and browsing for it. QEMU's NAT
+# does not carry multicast, so this is the closest a test gets to Bonjour.
+if [ "$selftest" = 1 ]; then
+    (
+        sleep 8
+        dns-sd -R mrs-selftest _macremote._tcp local 4918 host=127.0.0.1 >/var/log/dnssd-reg.log 2>&1 &
+        rp=$!
+        sleep 4
+        dns-sd -B _macremote._tcp local >/var/log/dnssd-browse.log 2>&1 &
+        bp=$!
+        sleep 5
+        kill $bp $rp 2>/dev/null
+        log "selftest: bonjour browse matched $(grep -c mrs-selftest /var/log/dnssd-browse.log) time(s)"
+        log "selftest: mdnsd $(ps -ax 2>/dev/null | grep -c '[m]dnsd') running; /var/run/mdnsd: $(ls -la /var/run/mdnsd 2>&1 | tr '\n' ' ')"
+        log "selftest: register: $(tr '\n' '|' </var/log/dnssd-reg.log)"
+        log "selftest: browse: $(tr '\n' '|' </var/log/dnssd-browse.log)"
+    ) &
+fi
+
+# Wired: static address if one is baked in, otherwise DHCP on everything.
+if [ -n "$ip" ]; then
+    for i in $(ifconfig -l); do
+        case "$i" in lo*|wlan*|bwn*|bwi*|ath*|iwn*|urtwn*|rtwn*|run*|bwfm*) continue ;; esac
+        ifconfig "$i" 2>/dev/null | grep -q 'no carrier' && continue
+        ifconfig "$i" inet "$ip" netmask "$mask" up && { log "static $ip on $i"; break; }
+    done
+else
+    dhcpcd -b >/dev/null 2>&1
+    # Bench cable: a fixed 10.77.0.2/30 next to DHCP/link-local, for a Mac at 10.77.0.1. Over
+    # link-local alone the Mac routes 169.254/16 out of its primary interface once the ARP entry
+    # expires, and ssh to the appliance stalled mid-transfer. dhcpcd leaves an alias it did not
+    # add alone, and a real LAN on the port keeps its DHCP address.
+    for i in $(ifconfig -l); do
+        case "$i" in lo*|wlan*|bwn*|bwi*|ath*|iwn*|urtwn*|rtwn*|run*|bwfm*) continue ;; esac
+        ifconfig "$i" inet 10.77.0.2 netmask 255.255.255.252 alias 2>/dev/null && { log "bench 10.77.0.2 on $i"; break; }
+    done
+fi
+
+# WiFi. The Broadcom driver attaches at boot but only brings the radio up when
+# asked, so a driver fault can never stop the boot. The marker catches a crash
+# loop: written before the bring-up, removed after; if it is still there next
+# boot the last attempt took the machine down, so skip it once.
+(
+    marker=/var/db/mrs-bwn-bringup
+    if sysctl -q hw.bwn.net80211 >/dev/null 2>&1; then
+        if [ -f "$marker" ]; then
+            rm -f "$marker"; sync
+            log "wifi: last bring-up did not finish; skipping this boot"
+        else
+            touch "$marker"; sync
+            mark "rc: wifi bring-up requested"
+            sysctl -w hw.bwn.net80211=1 >/dev/null 2>&1
+            n=0
+            while [ $n -lt 30 ] && ! ifconfig bwn_pci0 >/dev/null 2>&1; do sleep 1; n=$((n+1)); done
+            rm -f "$marker"; sync
+            # No TX aggregation: a lost frame of ours made the link stand still for up to 300 ms
+            # about once a second. A screen sends little but ACKs, so it gains nothing from it.
+            sysctl -w hw.bwn.ampdutx=0 >/dev/null 2>&1
+            ifconfig bwn_pci0 up >/dev/null 2>&1
+            log "wifi: bwn_pci0 radio up"
+        fi
+    fi
+    # Saved networks connect by themselves; choosing one happens on screen.
+    if [ -f /etc/wpa_supplicant.conf ]; then
+        for w in $(ifconfig -l); do
+            case "$w" in wlan*|bwn*|bwi*|ath*|iwn*|urtwn*|rtwn*|run*|bwfm*)
+                wpa_supplicant -B -D bsd -i "$w" -c /etc/wpa_supplicant.conf >/dev/null 2>&1
+                mark "rc: wpa_supplicant started"
+                dhcpcd -b "$w" >/dev/null 2>&1 ;;
+            esac
+        done
+    fi
+) &
+
+# Clock. A Mac whose clock battery is flat (the 2006 MacBook) boots with the RTC in the past; the
+# kernel then falls back to the image's build time, and TLS (Tailscale) fails on certificate dates.
+# Set it from the network once there is one - setting the time also writes the RTC - and again
+# every 6 hours. A direct cable without internet just keeps retrying, slowly.
+if [ -x /usr/sbin/ntpdate ]; then
+    (
+        n=0
+        while :; do
+            if ntpdate -b time.apple.com pool.ntp.org >/dev/null 2>&1; then
+                [ $n -ge 0 ] && log "time: set from the network: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+                n=-1; sleep 21600
+            elif [ $n -ge 0 ] && [ $n -lt 30 ]; then
+                n=$((n+1)); sleep 10
+            else
+                sleep 300
+            fi
+        done
+    ) &
+fi
+
+# Only with a key to let in: a released image has none until its owner adds one.
+if [ "$sshd" = 1 ] && [ -x /usr/sbin/sshd ] && [ -s /root/.ssh/authorized_keys ]; then
+    # Host key on the stick if / is writable, else on tmpfs (a new key each boot).
+    hk=/etc/ssh/ssh_host_ed25519_key
+    if [ ! -f "$hk" ] && ! ssh-keygen -q -t ed25519 -N '' -f "$hk" >/dev/null 2>&1; then
+        mkdir -p /var/run/ssh; hk=/var/run/ssh/ssh_host_ed25519_key
+        ssh-keygen -q -t ed25519 -N '' -f "$hk" >/dev/null 2>&1
+    fi
+    # -e: log to stderr (there is no syslogd); a start failure also goes to the appliance log
+    if /usr/sbin/sshd -e -h "$hk" 2>>/var/log/sshd.log; then
+        log "sshd: listening (host key $hk)"
+    else
+        log "sshd: failed: $(echo $(cat /var/log/sshd.log))"
+    fi
+fi
+
+# Tailscale (when the image carries it): switched on from the standby screen (Tab on the right-hand
+# panel), which leaves /var/lib/tailscale/enabled behind; the login itself lives in the daemon's state
+# there too, on the stick's writable root. tailscale_authkey= in /etc/mrs.conf logs in by itself once.
+if [ -x /usr/local/bin/tailscaled ] && { [ -f /var/lib/tailscale/enabled ] || [ -n "$tailscale_authkey" ]; }; then
+    mkdir -p /var/lib/tailscale
+    (
+        /usr/local/bin/tailscaled --tun=userspace-networking --state=/var/lib/tailscale/tailscaled.state \
+            --socket=/var/run/tailscaled.sock >>/var/log/tailscaled.log 2>&1
+    ) &
+    if [ -n "$tailscale_authkey" ]; then
+        touch /var/lib/tailscale/enabled
+        (
+            sleep 5
+            /usr/local/bin/tailscale --socket=/var/run/tailscaled.sock up --auth-key="$tailscale_authkey" \
+                --hostname="$(hostname)" --accept-dns=false --timeout=120s >>/var/log/tailscaled.log 2>&1
+        ) &
+    fi
+    log "tailscale: daemon started"
+fi
+
+log "rc: done"
+mark "rc: done"
+[ -n "$debug_tty" ] && dmesg >"$debug_tty"
+exit 0

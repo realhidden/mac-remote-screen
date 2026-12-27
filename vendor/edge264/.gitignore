@@ -1,0 +1,15 @@
+*
+!.gitignore
+!edge264*.c
+!edge264*.h
+!LICENSE_BSD.txt
+!Makefile
+!README.md
+!CMakeLists.txt
+!*.in
+!tests
+!tests/*.yaml
+# MRS: the sources are vendored, so they must be tracked (upstream ignores src/).
+!src
+!src/*.c
+!src/*.h

@@ -1,0 +1,5 @@
+# netbsd-kernel-build plus the two host tools the PowerPC image needs:
+# hfsutils (an HFS volume holding ofwboot, which Open Firmware boots from) and hfsprogs
+# (mkfs.hfsplus: the HFS+ boot volume Apple's EFI reads).
+FROM netbsd-kernel-build
+RUN apt-get update && apt-get install -y --no-install-recommends hfsutils hfsprogs && rm -rf /var/lib/apt/lists/*

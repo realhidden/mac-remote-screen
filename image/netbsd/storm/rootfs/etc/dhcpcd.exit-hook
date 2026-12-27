@@ -1,0 +1,6 @@
+# dhcpcd runs this after every event: an address for the boot trace (hw.mrs.boottrace).
+case "$reason" in
+BOUND|REBOOT|STATIC) sysctl -w hw.mrs.mark="dhcp: $interface address" >/dev/null 2>&1 ;;
+IPV4LL) sysctl -w hw.mrs.mark="dhcp: $interface link-local" >/dev/null 2>&1 ;;
+esac
+true

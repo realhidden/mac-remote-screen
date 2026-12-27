@@ -1,0 +1,5 @@
+ioconf	fthd
+include	"conf/files"
+include	"dev/pci/files.pci"
+pseudo-root	pci*
+fthd*	at pci? dev ? function ?

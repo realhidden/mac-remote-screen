@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "common",
+    "client",
+]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/realhidden/mac-remote-screen"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+log = "0.4"
+sdl2 = "0.38"
+crc32fast = "1.4"
+
+[profile.release]
+# opt-level 3, not "s". This profile governs the whole build including
+# openh264's C++ decoder, and -Os on a hot numeric decoder is punishing: the
+# appliance managed about 4fps at 1366x768 while the identical YUV conversion
+# takes 3.5ms on a Mac, so roughly 230ms per frame was going somewhere that no
+# amount of client-side tuning could reach. A few megabytes of extra binary is a
+# fair price next to a 2GB image.
+opt-level = 3
+lto = true

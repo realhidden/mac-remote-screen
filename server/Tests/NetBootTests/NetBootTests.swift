@@ -1,0 +1,118 @@
+import XCTest
+@testable import NetBoot
+
+final class NetBootTests: XCTestCase {
+    private func inform(_ apple: [UInt8], vendor: String = "AAPLBSDPC/i386/MacBookPro9,2", client: [UInt8] = [127, 0, 0, 1]) -> Data {
+        var p = [UInt8](repeating: 0, count: 236)
+        p[0] = 1; p[1] = 1; p[2] = 6
+        p.replaceSubrange(4..<8, with: [9, 8, 7, 6])
+        p.replaceSubrange(12..<16, with: client)
+        p.replaceSubrange(28..<34, with: [2, 0, 0, 1, 2, 3])
+        p += [99, 130, 83, 99, 53, 1, 8, 60, UInt8(vendor.utf8.count)] + Array(vendor.utf8)
+        return Data(p + [43, UInt8(apple.count)] + apple + [255])
+    }
+
+    func testListThenSelect() throws {
+        let list = try XCTUnwrap(BSDP.parse(inform([1, 1, 1, 2, 2, 1, 1, 5, 2, 3, 0xdf])))
+        XCTAssertEqual(list.replyPort, 0x3df)
+        XCTAssertTrue(list.isIntel)
+        let me: [UInt8] = [10, 0, 0, 7]
+        let a = [UInt8](try XCTUnwrap(BSDP.reply(to: list, server: me, name: "Screen", file: "f")))
+        XCTAssertEqual(a[0], 2)
+        XCTAssertEqual(Array(a[4..<8]), [9, 8, 7, 6])
+        XCTAssertEqual(Array(a[12..<16]), [127, 0, 0, 1])
+        XCTAssertNotNil(Data(a).range(of: Data([9, 11, 0x81, 0, 0x4d, 0x52, 6]) + Data("Screen".utf8)))
+        XCTAssertEqual(Array(a[20..<24]), [0, 0, 0, 0])      // no file yet
+
+        let pick: [UInt8] = [1, 1, 2, 2, 2, 1, 1, 3, 4, 10, 0, 0, 7, 8, 4, 0x81, 0, 0x4d, 0x52]
+        let select = try XCTUnwrap(BSDP.parse(inform(pick)))
+        let b = [UInt8](try XCTUnwrap(BSDP.reply(to: select, server: me, name: "Screen", file: "netboot.efi")))
+        XCTAssertEqual(Array(b[20..<24]), me)
+        XCTAssertEqual(String(decoding: b[108...].prefix { $0 != 0 }, as: UTF8.self), "netboot.efi")
+        // Another server's.
+        XCTAssertNil(BSDP.reply(to: select, server: [10, 0, 0, 8], name: "Screen", file: "f"))
+    }
+
+    func testOnlyMacsThatAskForItGetAnAnswer() {
+        XCTAssertNil(BSDP.parse(inform([1, 1, 1], vendor: "MSFT 5.0")))
+        XCTAssertNil(BSDP.parse(inform([1, 1, 1], client: [0, 0, 0, 0])))
+        XCTAssertNil(BSDP.parse(Data(count: 300)))
+        XCTAssertNil(BSDP.parse(Data([1, 2])))
+        var discover = [UInt8](inform([1, 1, 1]))
+        discover[242] = 1       // an ordinary DHCP request
+        XCTAssertNil(BSDP.parse(Data(discover)))
+    }
+
+    func testLoaderGetsBothAddresses() {
+        let blank = "MRSNETBOOT server=000.000.000.000 client=000.000.000.000"
+        let f = NetBootFiles(loader: Data("a\(blank)b\(blank)".utf8), blocks: [:])
+        let full = "MRSNETBOOT server=192.168.001.002 client=010.000.000.099"
+        XCTAssertEqual(f.loader(server: [192, 168, 1, 2], client: [10, 0, 0, 99]), Data("a\(full)b\(full)".utf8))
+    }
+
+    private func socket(_ port: UInt16) -> (Int32, Address) {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        var wait = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+        return (fd, Address([127, 0, 0, 1], port))
+    }
+
+    /// Serves tests/qemu-netboot.py until its file is gone. MRS_NETBOOT: the release's folder.
+    func testServesTheEmulator() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let folder = env["MRS_NETBOOT"], let flag = env["MRS_NETBOOT_FLAG"] else { throw XCTSkip("only for tests/qemu-netboot.py") }
+        let base = UInt16(20000 + getpid() % 20000)
+        let s = NetBootServer(files: try NetBootFiles(folder: URL(filePath: folder)), name: "x", ports: (base, base + 1, 4969)) { print("netboot: \($0)") }
+        try s.start()
+        try "ready".write(toFile: flag, atomically: true, encoding: .utf8)
+        while FileManager.default.fileExists(atPath: flag) { Thread.sleep(forTimeInterval: 0.2) }
+        s.stop()
+    }
+
+    func testServesEverythingOverRealSockets() throws {
+        let loader = Data((0..<5000).map { UInt8(truncatingIfNeeded: $0 / 7) }), root = Data((0..<40_000).map { UInt8(truncatingIfNeeded: $0 / 5) })
+        let base = UInt16(20000 + getpid() % 20000)
+        let s = NetBootServer(files: NetBootFiles(loader: loader, blocks: ["netroot.xz": root]), name: "x", ports: (base, base + 1, base + 2)) { _ in }
+        try s.start()
+        defer { s.stop() }
+        XCTAssertThrowsError(try NetBootServer(files: NetBootFiles(loader: loader, blocks: [:]), name: "y", ports: (base, base + 3, base + 4)) { _ in }.start())
+
+        for options in [[], ["blksize", "1024", "tsize", "0"]] {
+            let (fd, to) = socket(base + 1)
+            defer { close(fd) }
+            to.send(Data([0, 1]) + Data((["any", "octet"] + options).joined(separator: "\0").utf8) + [0], fd)
+            var got = Data(), size = 512, next: UInt16 = 1
+            while true {
+                let (d, from) = try XCTUnwrap(Address.receive(fd))
+                if d[1] == 6 {
+                    XCTAssertEqual(d.dropFirst(2), Data("blksize\u{0}1024\u{0}tsize\u{0}5000\u{0}".utf8))
+                    size = 1024
+                    from.send(Data([0, 4, 0, 0]), fd)
+                    continue
+                }
+                XCTAssertEqual(Array(d.prefix(4)), [0, 3, UInt8(next >> 8), UInt8(next & 255)])
+                got += d.dropFirst(4)
+                from.send(Data([0, 4]) + d[2..<4], fd)
+                next += 1
+                if d.count - 4 < size { break }
+            }
+            XCTAssertEqual(got, loader)
+        }
+
+        let (fd, to) = socket(base + 2)
+        defer { close(fd) }
+        func ask(_ first: UInt8, _ count: UInt8, _ name: String) { to.send(Data("MRSG".utf8) + [0, 0, 0, first, 0, 0, 0, count] + Data(name.utf8) + [0], fd) }
+        var got = Data()
+        for first in stride(from: 0, to: 40, by: 16) {
+            ask(UInt8(first), 16, "netroot.xz")
+            for n in first..<min(40, first + 16) {
+                let (d, _) = try XCTUnwrap(Address.receive(fd))
+                XCTAssertEqual(Array(d.prefix(12)), Array("MRSD".utf8) + [0, 0, 0, UInt8(n), 0, 0, 0x9c, 0x40])
+                got += d.dropFirst(12)
+            }
+        }
+        XCTAssertEqual(got, root)
+        ask(0, 16, "../secret")
+        XCTAssertEqual(try XCTUnwrap(Address.receive(fd)).0, Data("MRSD".utf8) + [0, 0, 0, 0, 255, 255, 255, 255])
+    }
+}

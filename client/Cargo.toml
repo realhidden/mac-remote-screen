@@ -1,0 +1,54 @@
+[package]
+name = "mrs-client"
+version = "0.1.0"
+edition.workspace = true
+# Only needed for the edge264 feature: the library is cross-compiled by
+# image/netbsd/build-mrsd.sh and found via EDGE264_LIB_DIR.
+build = "build.rs"
+
+[lib]
+name = "mrs_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mrsd"
+path = "src/main.rs"
+
+[[bin]]
+name = "capstream"
+path = "src/bin/capstream.rs"
+
+[[bin]]
+name = "decbench"
+path = "src/bin/decbench.rs"
+
+[[bin]]
+name = "fbbench"
+path = "src/bin/fbbench.rs"
+
+[[bin]]
+name = "e264check"
+path = "src/bin/e264check.rs"
+
+[features]
+# edge264 is a speed-focused H.264 decoder. On the appliance it decodes the
+# live stream in 2.77 ms/frame against openh264's 8.0, and it exposes the
+# Y/Cb/Cr planes, which is what makes the parallel BGRA conversion possible.
+# It needs a compiled static lib to link against; image/netbsd/build-mrsd.sh
+# builds it and points EDGE264_LIB_DIR at the result. Off by default so a plain
+# `cargo build` still works on a host that has not built it.
+default = []
+edge264 = []
+sdl = ["dep:sdl2"]
+
+[dependencies]
+mrs-common = { path = "../common" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+log = "0.4"
+# Tailscale login link as a QR code on the standby screen; no image/svg features.
+qrcode = { version = "0.14", default-features = false }
+# Standby text: IBM Plex Sans, rasterised with anti-aliasing (pure Rust, no system libraries).
+fontdue = { version = "0.9", default-features = false, features = ["std"] }
+env_logger = "0.11"
+openh264 = "0.9"
+sdl2 = { version = "0.38", default-features = false, features = ["image"], optional = true }

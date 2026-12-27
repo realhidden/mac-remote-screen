@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>MRSMicrophone</string>
+    <key>CFBundleIdentifier</key><string>hu.hidden.macremotescreen.microphone</string>
+    <key>CFBundleName</key><string>MRSMicrophone</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>CFPlugInFactories</key>
+    <dict><key>6B1E0C1A-5B0C-4B52-9E0B-6D5253304D49</key><string>MRSMicrophoneCreate</string></dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array><string>6B1E0C1A-5B0C-4B52-9E0B-6D5253304D49</string></array>
+    </dict>
+</dict>
+</plist>

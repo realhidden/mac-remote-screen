@@ -1,0 +1,25 @@
+[package]
+name = "mrs-tailscale"
+version = "0.1.0"
+edition = "2021"
+description = "tailscaled and tailscale in one, for the PowerPC appliance"
+
+[workspace]
+
+[features]
+# For a test server without TLS.
+plain-http = ["dep:ts_control", "ts_control/insecure-keyfetch"]
+
+[dependencies]
+libc = "0.2"
+tailscale = "=0.8.1"
+tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+ts_control = { version = "=0.8.1", optional = true }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

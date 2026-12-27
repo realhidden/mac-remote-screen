@@ -1,0 +1,9 @@
+#!/bin/sh
+# powerd(8) runs this for the laptop lid: lid_switch <device> pressed|released.
+# "pressed" is the lid closing. mrsd watches the file: closed -> panel off, stream dropped,
+# Bonjour advert withdrawn (the Mac removes the screen); open -> all of it back.
+case "$2" in
+pressed)  echo closed >/var/run/mrs-lid ;;
+released) echo open >/var/run/mrs-lid ;;
+esac
+exit 0

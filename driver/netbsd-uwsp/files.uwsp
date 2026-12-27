@@ -1,0 +1,4 @@
+# Apple Wellspring multitouch trackpads
+device	uwsp: wsmousedev
+attach	uwsp at usbifif
+file	dev/usb/uwsp.c			uwsp

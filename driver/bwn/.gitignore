@@ -1,0 +1,5 @@
+# Diagnostic tools, cross-built for the target (see docs/debugging.md)
+/tools/*
+!/tools/*.c
+!/tools/*.py
+__pycache__/

@@ -1,0 +1,10 @@
+[package]
+name = "mrs-common"
+version = "0.1.0"
+edition.workspace = true
+
+# Pure-logic crate: wire protocol types + framing used by both server (via FFI/interop)
+# and client. No async, no deps beyond a tiny amount for tests.
+
+[lib]
+crate-type = ["rlib", "staticlib"]

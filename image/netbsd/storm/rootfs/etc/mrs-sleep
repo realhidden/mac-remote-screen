@@ -1,0 +1,50 @@
+#!/bin/sh
+# S3, plus the bring-back NetBSD does not do on the MacBookAir7,2. The USB network adapter
+# loses power while asleep and only its driver's attach initialises the chip (axen: PHY power-up,
+# clocks), so it is detached and the hubs rescanned to attach it afresh. Everything goes to
+# /tmp/wake.log (tmpfs: readable even if the root stick did not come back).
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+L=/tmp/wake.log
+# mrsd keeps the panel mapped, which hides the console through the wake. Pause rc's respawn
+# loop (mrsd's parent) and stop mrsd; the loop resumes, and respawns it, once the bring-back is done.
+sup=$(ps -axo ppid,command | awk '$2 == "/usr/local/bin/mrsd" { print $1; exit }')
+[ -n "$sup" ] && kill -STOP "$sup" && pkill -f "^/usr/local/bin/mrsd" && sleep 1
+# The EC's wake bookkeeping (sbsbat's EC probe): 0x06 wake reason, 0x60 lid switch,
+# 0x64-65 wake-source status, 0x68-69 wake enables (0x68 bit 0: lid open).
+ec() {
+    s=
+    for o in 0x06 0x60 0x64 0x65 0x68 0x69; do
+        sysctl -w hw.sbsbat.ecoff=$o >/dev/null 2>&1 || return
+        s="$s $o=$(sysctl -n hw.sbsbat.ecbyte)"
+    done
+    echo "ec $1:$s"
+}
+sync
+echo "sleep $(date)" >>$L
+ec before >>$L
+sysctl -w hw.acpi.sleep.state=3 >>$L 2>&1
+ec after >>$L
+{
+    echo "woke $(date)"
+    # Woken means wanted. powerd may not see the lid open that woke us, and the next mrsd would
+    # take a stale "closed" for a fresh close and suspend again; a later close still comes through.
+    echo open >/var/run/mrs-lid
+    for i in $(ifconfig -l); do
+        case "$i" in axen*|axe*|ure*|cdce*|mue*|smsc*|udav*|url*|cue*|kue*|aue*)
+            drvctl -d "$i" && echo "detached $i" ;;
+        esac
+    done
+    for h in uhub0 uhub1 uhub2 uhub3; do
+        drvctl -r -a usbdevif "$h" 2>/dev/null && echo "rescanned $h"
+    done
+    sleep 2
+    # the bench address (rc) comes back with the interface
+    for i in $(ifconfig -l); do
+        case "$i" in lo*|wlan*|bwn*|bwi*|ath*|iwn*|urtwn*|rtwn*|run*|bwfm*) continue ;; esac
+        ifconfig "$i" inet 10.77.0.2 netmask 255.255.255.252 alias 2>/dev/null && { echo "bench on $i"; break; }
+    done
+    ifconfig -a
+    dd if=/dev/rdk1 of=/dev/null bs=65536 count=16 2>&1 && echo "root stick reads"
+} >>$L 2>&1
+dmesg >/tmp/wake.dmesg 2>&1
+[ -n "$sup" ] && kill -CONT "$sup"

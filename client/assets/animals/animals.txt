@@ -1,0 +1,33 @@
+# animal | what the recolourable body is | fixed markings and extras (prompt lines)
+Leopard|fur|Markings: rosette spots in pure black (#101014). Eyes: bright green (#3fd16a). Nose: pink (#e07a95).
+Tiger|fur|Markings: bold stripes in pure black (#101014). Eyes: bright green (#3fd16a). Nose: pink (#e07a95).
+Lion|fur and mane (mane in the darker greys)|No black markings; tail tuft in the darkest grey. Eyes: amber (#e0a030). Nose: pink (#e07a95).
+Panda|fur|Eye patches, ears, legs and the shoulder band in pure black (#101014). Eyes: dark navy. Nose: pure black.
+Falcon|feathers|Wing bars and the moustache stripe in pure black (#101014). Beak and feet: amber (#e0a030). Eyes: pure black with an amber ring.
+Eagle|feathers (head in the lightest grey)|Beak and talons: amber (#e0a030). Eyes: amber (#e0a030). No black markings.
+Otter|fur|Nose: pure black (#101014). Eyes: pure black. Whiskers: none.
+Fox|fur|Ear backs and lower legs in pure black (#101014). Eyes: amber (#e0a030). Nose: pure black.
+Wolf|fur|No markings. Eyes: amber (#e0a030). Nose: pure black (#101014).
+Bear|fur|No markings. Eyes and nose: pure black (#101014).
+Lynx|fur|Ear tufts and a few small spots in pure black (#101014). Eyes: bright green (#3fd16a). Nose: pink (#e07a95).
+Heron|feathers|Crest stripe in pure black (#101014). Long beak and legs: amber (#e0a030). Eyes: amber.
+Raven|feathers (use only the darker greys, #9a9a9a to #5a5a5a)|Beak and feet: dark navy (#1b1f3a). Eyes: bright green (#3fd16a).
+Orca|skin (the white patches and belly)|The back, fins and head top in pure black (#101014). Eyes: hidden in the black.
+Dolphin|skin|No markings. Eye: pure black (#101014).
+Gecko|scaly skin|Spots in pure black (#101014). Eyes: bright green (#3fd16a).
+Badger|fur|Face stripes and legs in pure black (#101014). Eyes and nose: pure black.
+Bison|fur|Horns and hooves: pure black (#101014). Eyes: pure black.
+Cobra|scales|Hood pattern in pure black (#101014). Tongue: pink (#e07a95). Eyes: amber (#e0a030).
+Crane|feathers|Neck, wing tips in pure black (#101014). Crown patch: pink (#e07a95). Beak and legs: amber (#e0a030).
+Moose|fur|Antlers: tan (#b08a5a). Hooves: pure black (#101014). Eyes and nose: pure black.
+Puma|fur|Tail tip and muzzle marks in pure black (#101014). Eyes: bright green (#3fd16a). Nose: pink (#e07a95).
+Koala|fur|Big nose: pure black (#101014). Eyes: pure black.
+Lemur|fur|Rings on the long tail and the eye masks in pure black (#101014). Eyes: amber (#e0a030).
+Marmot|fur|No markings. Nose and eyes: pure black (#101014). Teeth: none showing.
+Osprey|feathers|Eye stripe and wing marks in pure black (#101014). Beak and talons: amber (#e0a030). Eyes: amber.
+Panther|fur (use the darker greys, #a0a0a0 to #505050)|No markings. Eyes: bright green (#3fd16a). Nose: pink (#e07a95).
+Penguin|feathers (the belly and face patches)|Back, head and flippers in pure black (#101014). Beak and feet: amber (#e0a030).
+Rhino|skin|Horns in the darkest grey. Eyes: pure black (#101014).
+Shark|skin|No markings, mouth closed, no teeth showing. Eye: pure black (#101014).
+Turtle|shell and skin|Shell plate seams in pure black (#101014). Eyes: pure black.
+Walrus|skin|Tusks: light amber (#f0d090). Whiskers: none. Eyes: pure black (#101014).

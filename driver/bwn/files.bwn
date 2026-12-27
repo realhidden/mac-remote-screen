@@ -1,0 +1,57 @@
+# bwn(4): Broadcom BCM43xx PCI wireless (the N-PHY BCM43224/43225, the
+# HT-PHY BCM4331, the AC-PHY BCM4360), built into the kernel. install-tree.sh
+# appends the non-comment lines to sys/dev/pci/files.pci.
+#
+# The device line needs its colon and interface list, since bwn_pci is
+# defined here (see docs/driver.md, "config(1) declarations"). config(1)
+# only compiles a `file` whose device is instantiated, so the kernel conf
+# also needs
+#
+#   bwn_pci*  at pci? dev ? function ?
+
+# options BWN_DEBUG: the diagnostic hw.bwn.* sysctls (docs/debugging.md)
+defflag	opt_bwn.h	BWN_DEBUG
+
+# The b43 port (GPL-2.0, from Linux v6.6.151) and its Linux-compat shim are
+# a separate attribute so their include path and relaxed warnings apply to
+# them only, not to if_bwn_pci.c or the rest of the kernel.
+define	bwn_b43
+file	dev/pci/bwn/b43/bwn_bcma.c		bwn_b43
+file	dev/pci/bwn/b43/bwn_b43.c		bwn_b43
+file	dev/pci/bwn/b43/bwn_dma.c		bwn_b43
+file	dev/pci/bwn/b43/bwn_tx.c		bwn_b43
+file	dev/pci/bwn/b43/bwn_os.c		bwn_b43
+file	dev/pci/bwn/b43/b43_main_glue.c		bwn_b43
+file	dev/pci/bwn/b43/b43_phy_common.c	bwn_b43
+file	dev/pci/bwn/b43/b43_phy_n.c		bwn_b43
+file	dev/pci/bwn/b43/b43_tables_nphy.c	bwn_b43
+file	dev/pci/bwn/b43/b43_radio_2055.c	bwn_b43
+file	dev/pci/bwn/b43/b43_radio_2056.c	bwn_b43
+file	dev/pci/bwn/b43/b43_radio_2057.c	bwn_b43
+file	dev/pci/bwn/b43/b43_ppr.c		bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ht.c		bwn_b43
+file	dev/pci/bwn/b43/b43_tables_phy_ht.c	bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ac.c		bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ac_bw.c		bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ac_noise.c	bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ac_radio.c	bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ac_rxgain.c	bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ac_seq.c		bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ac_tables.c	bwn_b43
+file	dev/pci/bwn/b43/b43_phy_ac_txpower.c	bwn_b43
+file	dev/pci/bwn/b43/b43_radio_2059.c	bwn_b43
+makeoptions	bwn_b43	"CPPFLAGS.bwn_b43"+="-I$S/dev/pci/bwn/compat -I$S/dev/pci/bwn/b43"
+makeoptions	bwn_b43	"CPPFLAGS.bwn_b43"+="-DCONFIG_B43_BCMA -DCONFIG_B43_PHY_N -DCONFIG_B43_PHY_HT -DCONFIG_B43_PHY_AC"
+# In CPPFLAGS, not COPTS: the compile line is COPTS CFLAGS CPPFLAGS, and the
+# kernel's -Werror -Wshadow in CFLAGS would override anything in COPTS.
+makeoptions	bwn_b43	"COPTS.bwn_b43"+="-fwrapv"
+makeoptions	bwn_b43	"CPPFLAGS.bwn_b43"+="-Wno-error -Wno-missing-prototypes -Wno-shadow -Wno-cast-qual -Wno-comment -Wno-unused-variable -Wno-unused-function -Wno-missing-field-initializers -Werror=implicit-function-declaration -Werror=implicit-int -Werror=int-conversion -Werror=incompatible-pointer-types"
+device	bwn_pci: ether, ifnet, bwn_b43
+attach	bwn_pci at pci
+file	dev/pci/if_bwn_pci.c		bwn_pci
+file	dev/pci/bwn_net80211.c		bwn_pci
+file	dev/pci/bwn_ampdu.c		bwn_pci
+file	dev/pci/bwn_crypto.c		bwn_pci
+file	dev/pci/bwn_ht.c		bwn_pci
+file	dev/pci/bwn_rate.c		bwn_pci
+file	dev/pci/bwn_debug.c		bwn_pci & bwn_debug

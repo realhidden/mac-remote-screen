@@ -1,0 +1,610 @@
+libavcodec's H.264 decoder on a PowerPC 7450 (iMac G4), 1024x768:
+- ff_mrs_mb: a call for every finished macroblock, for writing it to video memory at once.
+- ff_mrs_keep: a macroblock that did not change since the frame buffer was used last is left alone.
+- ff_mrs_claim, set where cache lines are 32 bytes long: lines that are overwritten whole are claimed
+  instead of read from RAM first (1.1-1.4 ms a picture), and all of the motion source is prefetched,
+  not every other line (0.7 ms when scrolling).
+- Chroma at whole pixels is copied, not interpolated.
+- A skipped macroblock that did not move, or moved as its neighbours did, takes a short way without vector
+  prediction (mrs_skip_easy) and tells in ff_mrs_still whether it stayed; its tables are written a cache line at a time.
+- The skipped macroblocks after one that did not move are done all at once while ff_mrs_run says that the
+  frame buffer still holds them (ff_mrs_skip_run). A still desktop: 6.2 -> 4.6 ms a picture.
+- Whole-pixel copies between aligned rows go without a permutation.
+- The coefficients of four blocks are read by one function that keeps the bits in a register (mrs_four),
+  from 2 KB of tables: libavcodec's take 36 KB, more than the first-level cache (2% on film).
+
+diff -ru a/libavcodec/h264_cavlc.c b/libavcodec/h264_cavlc.c
+--- a/libavcodec/h264_cavlc.c
++++ b/libavcodec/h264_cavlc.c
+@@ -312,6 +312,36 @@
+     }
+ }
+ 
++/* MRS: libavcodec's tables for these codes take 36 KB, more than the first-level cache of a G4. The same
++   in 2 KB: a token by the zeros before its first one and the three bits after it, plus the fixed-length
++   ones, as symbol << 8 | length; total_zeros from two coefficients on as symbol << 4 | length. */
++static uint16_t mrs_token[3 * 17 * 8 + 64];
++static uint8_t mrs_zeros[16][64];
++
++static av_cold void mrs_init_tables(void)
++{
++    for (int i = 0; i < FF_ARRAY_ELEMS(mrs_token); i++)
++        mrs_token[i] = 31 << 2 << 8 | 1; /* no such code: too many coefficients */
++    for (int t = 0; t < 4; t++)
++        for (int sym = 0; sym < 4 * 17; sym++) {
++            const int len = coeff_token_len[t][sym], bits = coeff_token_bits[t][sym];
++            const int zeros = len - 1 - av_log2(bits), after = av_log2(bits);
++            if (!len)
++                continue;
++            if (t == 3)
++                mrs_token[3 * 17 * 8 + bits] = sym << 8 | len;
++            else
++                for (int i = 0; i < 8 >> after; i++)
++                    mrs_token[(t * 17 + zeros) * 8 + ((bits - (1 << after)) << (3 - after)) + i] = sym << 8 | len;
++        }
++    for (int t = 2; t < 16; t++)
++        for (int sym = 0; sym <= 16 - t; sym++) {
++            const int len = total_zeros_len[t - 1][sym];
++            for (int i = 0; i < 64 >> len; i++)
++                mrs_zeros[t][(total_zeros_bits[t - 1][sym] << (6 - len)) + i] = sym << 4 | len;
++        }
++}
++
+ av_cold void ff_h264_decode_init_vlc(void)
+ {
+     const VLCElem *coeff_token_vlc_original[4];
+@@ -377,6 +407,7 @@
+     av_assert1(state.size == 0);
+ 
+     init_cavlc_level_tab();
++    mrs_init_tables();
+ }
+ 
+ static inline int get_level_prefix(GetBitContext *gb){
+@@ -591,6 +622,184 @@
+     return 0;
+ }
+ 
++/* MRS: a table entry, in one load where that takes no more shifting. */
++static av_always_inline int mrs_sym(const VLCElem *e, int *len)
++{
++#if HAVE_BIGENDIAN
++    const uint32_t v = AV_RN32A(e);
++    *len = (int16_t)v;
++    return (int32_t)v >> 16;
++#else
++    *len = e->len;
++    return e->sym;
++#endif
++}
++
++static av_always_inline int mrs_level(int suffix_length, unsigned bits, int *len)
++{
++#if HAVE_BIGENDIAN
++    const unsigned v = AV_RN16A(cavlc_level_tab[suffix_length][bits]);
++    *len = v & 0xff;
++    return (int8_t)(v >> 8);
++#else
++    *len = cavlc_level_tab[suffix_length][bits][1];
++    return cavlc_level_tab[suffix_length][bits][0];
++#endif
++}
++
++/* MRS: decode_residual for four 4x4 blocks in a row, 8 bits deep. The next bits stay in a register from
++   one symbol to the next: w holds them from the top, have says how many, end is where they end. Returns
++   the numbers of coefficients or'ed together. */
++static av_noinline int mrs_four(const H264Context *h, H264SliceContext *sl, GetBitContext *gb, int16_t *block,
++                                int n, const uint8_t *const scan, const uint32_t *const qmul, const int max_coeff)
++{
++    const uint8_t *const buf = gb->buffer;
++    int level[16];
++    int any = 0;
++    unsigned end, pos;
++    uint32_t w;
++    int have;
++
++#define LOAD() do { w = AV_RB32(buf + (pos >> 3)) << (pos & 7); have = 32 - (pos & 7); end = pos + have; } while (0)
++#define NEED(x) do { if (have < (x)) { pos = end - have; LOAD(); } } while (0)
++#define SKIP(x) do { w <<= (x); have -= (x); } while (0)
++    pos = gb->index;
++    LOAD();
++    for (int last = n + 4; n < last; n++, block += 16) {
++        const uint8_t *scantable = scan;
++        const int around = pred_non_zero_count(h, sl, n);
++        int len, sym, total_coeff, trailing_ones, zeros_left, i;
++
++        NEED(16);
++        if (around < 8) {
++            const int zeros = ff_clz(w | 0x8000);
++            sym = mrs_token[((around > 1) + (around > 3)) * 17 * 8 + zeros * 8 + (w << zeros << 1 >> 29)];
++        } else
++            sym = mrs_token[3 * 17 * 8 + (w >> 26)];
++        len = sym & 0xff;
++        sym >>= 8;
++        SKIP(len);
++        total_coeff = sym >> 2;
++        sl->non_zero_count_cache[scan8[n]] = total_coeff;
++        if (!total_coeff)
++            continue;
++        if (total_coeff > max_coeff) {
++            av_log(h->avctx, AV_LOG_ERROR, "corrupted macroblock %d %d (total_coeff=%d)\n", sl->mb_x, sl->mb_y, total_coeff);
++            return -1;
++        }
++        any |= total_coeff;
++        trailing_ones = sym & 3;
++
++        NEED(3 + LEVEL_TAB_BITS);
++        level[0] = 1 - (w >> 31 << 1);
++        level[1] = 1 - (w >> 30 & 1) * 2;
++        level[2] = 1 - (w >> 29 & 1) * 2;
++        SKIP(trailing_ones);
++
++        if (trailing_ones < total_coeff) {
++            int suffix_length = total_coeff > 10 & trailing_ones < 3;
++            int first = trailing_ones < 3 ? 2 : 0;
++            i = trailing_ones;
++            do {
++                static const unsigned int suffix_limit[7] = { 0, 3, 6, 12, 24, 48, INT_MAX };
++                int level_code;
++
++                NEED(LEVEL_TAB_BITS);
++                level_code = mrs_level(suffix_length, w >> (32 - LEVEL_TAB_BITS), &len);
++                SKIP(len);
++                if (level_code >= 100) {
++                    int prefix = level_code - 100, mask;
++                    gb->index = end - have;
++                    if (prefix == LEVEL_TAB_BITS)
++                        prefix += get_level_prefix(gb);
++                    if (prefix > 25 + 3) {
++                        av_log(h->avctx, AV_LOG_ERROR, "Invalid level prefix\n");
++                        return -1;
++                    }
++                    if (prefix < 14 + !!suffix_length)
++                        level_code = (prefix << suffix_length) + (suffix_length ? get_bits(gb, suffix_length) : 0);
++                    else if (prefix == 14)
++                        level_code = prefix + get_bits(gb, 4);
++                    else {
++                        level_code = suffix_length ? 15 << suffix_length : 30;
++                        if (prefix >= 16)
++                            level_code += (1 << (prefix - 3)) - 4096;
++                        level_code += get_bits(gb, prefix - 3);
++                    }
++                    pos = gb->index;
++                    LOAD();
++                    level_code += i == trailing_ones ? first : 0;
++                    mask = -(level_code & 1);
++                    level_code = (((2 + level_code) >> 1) ^ mask) - mask;
++                    if (i == trailing_ones)
++                        suffix_length = 2;
++                    else
++                        suffix_length += suffix_limit[suffix_length] + level_code > 2U * suffix_limit[suffix_length];
++                } else if (i == trailing_ones) {
++                    level_code += ((level_code >> 31) | 1) & -(trailing_ones < 3);
++                    suffix_length = 1 + (level_code + 3U > 6U);
++                } else
++                    suffix_length += suffix_limit[suffix_length] + level_code > 2U * suffix_limit[suffix_length];
++                level[i] = level_code;
++            } while (++i < total_coeff);
++        }
++
++        zeros_left = 0;
++        if (total_coeff < max_coeff) {
++            NEED(TOTAL_ZEROS_VLC_BITS);
++            if (total_coeff > 1) {
++                zeros_left = mrs_zeros[total_coeff][w >> 26];
++                len = zeros_left & 15;
++                zeros_left = len ? zeros_left >> 4 : -1;
++            } else if (w >> 31)
++                len = 1;
++            else {
++                const int zeros = ff_clz(w | 1 << 22);
++                zeros_left = zeros < 8 ? 2 * zeros - (w << zeros >> 30 & 1) : zeros == 8 ? 15 : -1;
++                len = zeros < 8 ? zeros + 2 : 9;
++            }
++            SKIP(len);
++            if (zeros_left < 0) {
++                av_log(h->avctx, AV_LOG_ERROR, "invalid total_zeros at %d %d\n", sl->mb_x, sl->mb_y);
++                return -1;
++            }
++        }
++        scantable += zeros_left + total_coeff - 1;
++        block[*scantable] = (int)(level[0] * qmul[*scantable] + 32) >> 6;
++        for (i = 1; i < total_coeff && zeros_left > 0; i++) {
++            int run;
++            if (zeros_left < 7) {
++                NEED(RUN_VLC_BITS);
++                run = mrs_sym(run_vlc[zeros_left] + (w >> (32 - RUN_VLC_BITS)), &len);
++            } else {
++                NEED(12);
++                run = mrs_sym(run7_vlc_table + (w >> (32 - RUN7_VLC_BITS)), &len);
++                if (len < 0) {
++                    SKIP(RUN7_VLC_BITS);
++                    run = mrs_sym(run7_vlc_table + (w >> (32 + len)) + run, &len);
++                }
++            }
++            SKIP(len);
++            zeros_left -= run;
++            scantable -= 1 + run;
++            block[*scantable] = (int)(level[i] * qmul[*scantable] + 32) >> 6;
++        }
++        if (zeros_left < 0) {
++            av_log(h->avctx, AV_LOG_ERROR, "negative number of zero coeffs at %d %d\n", sl->mb_x, sl->mb_y);
++            return -1;
++        }
++        for (; i < total_coeff; i++) {
++            scantable--;
++            block[*scantable] = (int)(level[i] * qmul[*scantable] + 32) >> 6;
++        }
++    }
++    gb->index = end - have;
++    return any;
++#undef LOAD
++#undef NEED
++#undef SKIP
++}
++
+ static av_always_inline
+ int decode_luma_residual(const H264Context *h, H264SliceContext *sl,
+                          GetBitContext *gb, const uint8_t *scan,
+@@ -612,7 +821,11 @@
+ 
+         if(cbp&15){
+             for(i8x8=0; i8x8<4; i8x8++){
+-                for(i4x4=0; i4x4<4; i4x4++){
++                if (!pixel_shift) {
++                    if (mrs_four(h, sl, gb, sl->mb + 16 * (4*i8x8 + p*16), 4*i8x8 + p*16, scan + 1,
++                                 h->ps.pps->dequant4_coeff[p][qscale], 15) < 0)
++                        return -1;
++                } else for(i4x4=0; i4x4<4; i4x4++){
+                     const int index= i4x4 + 4*i8x8 + p*16;
+                     if( decode_residual(h, sl, gb, sl->mb + (16*index << pixel_shift),
+                         index, scan + 1, h->ps.pps->dequant4_coeff[p][qscale], 15) < 0 ){
+@@ -643,6 +856,12 @@
+                     nnz = &sl->non_zero_count_cache[scan8[4 * i8x8 + p * 16]];
+                     nnz[0] += nnz[1] + nnz[8] + nnz[9];
+                     new_cbp |= !!nnz[0] << i8x8;
++                } else if (!pixel_shift) {
++                    int any = mrs_four(h, sl, gb, sl->mb + 16 * (4*i8x8 + p*16), 4*i8x8 + p*16, scan,
++                                       h->ps.pps->dequant4_coeff[cqm][qscale], 16);
++                    if (any < 0)
++                        return -1;
++                    new_cbp |= any << i8x8;
+                 }else{
+                     for(i4x4=0; i4x4<4; i4x4++){
+                         const int index= i4x4 + 4*i8x8 + p*16;
+@@ -1125,7 +1344,11 @@
+                     const uint32_t *qmul = h->ps.pps->dequant4_coeff[chroma_idx+1+(IS_INTRA( mb_type ) ? 0:3)][sl->chroma_qp[chroma_idx]];
+                     int16_t *mb = sl->mb + (16*(16 + 16*chroma_idx) << pixel_shift);
+                     for (i8x8 = 0; i8x8<num_c8x8; i8x8++) {
+-                        for (i4x4 = 0; i4x4 < 4; i4x4++) {
++                        if (!pixel_shift) {
++                            if (mrs_four(h, sl, gb, mb, 16 + 16*chroma_idx + 8*i8x8, scan + 1, qmul, 15) < 0)
++                                return -1;
++                            mb += 64;
++                        } else for (i4x4 = 0; i4x4 < 4; i4x4++) {
+                             const int index = 16 + 16*chroma_idx + 8*i8x8 + i4x4;
+                             if (decode_residual(h, sl, gb, mb, index, scan + 1, qmul, 15) < 0)
+                                 return -1;
+diff -ru a/libavcodec/h264_mb.c b/libavcodec/h264_mb.c
+--- a/libavcodec/h264_mb.c
++++ b/libavcodec/h264_mb.c
+@@ -37,6 +37,30 @@
+ #include "rectangle.h"
+ #include "threadframe.h"
+ 
++/* MRS: called with every finished macroblock. */
++void (*ff_mrs_mb)(const H264Context *h, const H264SliceContext *sl, const uint8_t *y, const uint8_t *cb,
++                  const uint8_t *cr);
++/* MRS: 1 if the frame buffer still holds this macroblock from an earlier picture. If not, 2 or 4 is set
++   when the next one, or one of the next three, may well be such a one. */
++int (*ff_mrs_keep)(const H264Context *h, const H264SliceContext *sl);
++/* MRS: of the n macroblocks after this one, skipped in place, how many the frame buffer still holds. */
++int (*ff_mrs_run)(const H264Context *h, const H264SliceContext *sl, int n);
++/* The cache lines are 32 bytes long. */
++int ff_mrs_claim;
++/* MRS: this macroblock is skipped and has not moved. */
++int ff_mrs_still;
++/* The macroblocks whose lines were claimed last: they hold nothing any more. */
++static int mrs_y = -1, mrs_c = -1;
++
++/* MRS: claim cache lines that are overwritten whole, instead of reading them from RAM first. */
++static av_always_inline void mrs_claim(uint8_t *p, ptrdiff_t stride, int rows)
++{
++#if ARCH_PPC
++    for (int i = 0; i < rows; i++)
++        __asm__ volatile("dcbz 0,%0" :: "r"(p + i * stride) : "memory");
++#endif
++}
++
+ static inline int get_lowest_part_list_y(H264SliceContext *sl,
+                                          int n, int height, int y_offset, int list)
+ {
+@@ -496,12 +520,16 @@
+                         (my + (sl->mb_x & 3) * 4) * sl->mb_linesize +
+                         (64 << pixel_shift);
+         h->vdsp.prefetch(src[0] + off, sl->linesize, 4);
++        if (ff_mrs_claim) /* 32-byte ones: the other half */
++            h->vdsp.prefetch(src[0] + off + 32, sl->linesize, 4);
+         if (chroma_idc == 3 /* yuv444 */) {
+             h->vdsp.prefetch(src[1] + off, sl->linesize, 4);
+             h->vdsp.prefetch(src[2] + off, sl->linesize, 4);
+         } else {
+             off= ((mx>>1)+64) * (1<<pixel_shift) + ((my>>1) + (sl->mb_x&7))*sl->uvlinesize;
+             h->vdsp.prefetch(src[1] + off, src[2] - src[1], 2);
++            if (ff_mrs_claim)
++                h->vdsp.prefetch(src[1] + off + 32, src[2] - src[1], 2);
+         }
+     }
+ }
+@@ -815,4 +843,49 @@
+         hl_decode_mb_simple_16(h, sl);
+     } else
+         hl_decode_mb_simple_8(h, sl);
++    ff_mrs_still = 0;
++}
++
++static av_always_inline void mrs_zeros(void *v, int n)
++{
++    uint8_t *p = v, *e = p + n;
++#if ARCH_PPC
++    if (ff_mrs_claim) {
++        for (; p < e && ((uintptr_t)p & 31); p += 4)
++            AV_WN32A(p, 0);
++        for (; e - p >= 32; p += 32)
++            __asm__ volatile("dcbz 0,%0" :: "r"(p) : "memory");
++    }
++#endif
++    for (; p < e; p += 4) {
++        AV_WN32A(p, 0);
++        __asm__ volatile("" ::: "memory");
++    }
++}
++
++/* MRS: after a skipped macroblock that did not move, the skipped ones to its right did not move either
++   (8.4.1.1: mvLXA is zero). Those the frame buffer still holds are done here, all at once. */
++void ff_mrs_skip_run(const H264Context *h, H264SliceContext *sl);
++void ff_mrs_skip_run(const H264Context *h, H264SliceContext *sl)
++{
++    const int x = sl->mb_x + 1, xy = sl->mb_xy + 1;
++    int n = FFMIN3(sl->mb_skip_run, h->mb_width - x, sl->next_slice_idx - x - sl->mb_y * h->mb_width);
++    int16_t (*mv)[2] = h->cur_pic.motion_val[0] + 4 * x + 4 * sl->mb_y * h->b_stride;
++
++    if (n <= 0 || !ff_mrs_run || h->picture_structure != PICT_FRAME || FRAME_MBAFF(h) || sl->is_complex ||
++        mrs_y == xy - (x & 1) || mrs_c == xy - (x & 3) || (n = ff_mrs_run(h, sl, n)) <= 0)
++        return;
++    mrs_zeros(h->non_zero_count[xy], 48 * n);
++    for (int i = 0; i < 4; i++)
++        mrs_zeros(mv[i * h->b_stride], 16 * n);
++    mrs_zeros(&h->cur_pic.ref_index[0][4 * xy], 4 * n);
++    for (int i = 0; i < n; i++) {
++        h->cur_pic.mb_type[xy + i] = MB_TYPE_16x16 | MB_TYPE_P0L0 | MB_TYPE_P1L0 | MB_TYPE_SKIP;
++        h->slice_table[xy + i]     = sl->slice_num;
++    }
++    memset(&h->cur_pic.qscale_table[xy], sl->qscale, n);
++    memset(&h->list_counts[xy], sl->list_count, n);
++    sl->mb_x        += n;
++    sl->mb_xy       += n;
++    sl->mb_skip_run -= n;
+ }
+diff -ru a/libavcodec/h264_mb_template.c b/libavcodec/h264_mb_template.c
+--- a/libavcodec/h264_mb_template.c
++++ b/libavcodec/h264_mb_template.c
+@@ -57,8 +57,32 @@
+     dest_cb = h->cur_pic.f->data[1] +  (mb_x << PIXEL_SHIFT) * 8 + mb_y * sl->uvlinesize * block_h;
+     dest_cr = h->cur_pic.f->data[2] +  (mb_x << PIXEL_SHIFT) * 8 + mb_y * sl->uvlinesize * block_h;
+ 
++    const int keep = SIMPLE && ff_mrs_keep ? ff_mrs_keep(h, sl) : 0;
++
++    if (keep == 1) {
++        if (mrs_y != mb_xy - (mb_x & 1) && mrs_c != mb_xy - (mb_x & 3)) {
++            h->list_counts[mb_xy] = sl->list_count;
++            if (ff_mrs_mb)
++                ff_mrs_mb(h, sl, dest_y, dest_cb, dest_cr);
++            return;
++        }
++    } else if (SIMPLE && !sl->deblocking_filter && ff_mrs_claim &&
++        !(((uintptr_t)h->cur_pic.f->data[0] | (uintptr_t)h->cur_pic.f->data[1] | (uintptr_t)h->cur_pic.f->data[2] |
++           sl->linesize | sl->uvlinesize) & 31)) {
++        /* 32 bytes a line: two macroblocks of luma, four of chroma. */
++        if (!(mb_x & 1) && mb_x + 1 < h->mb_width && !(keep & 2)) {
++            mrs_claim(dest_y, sl->linesize, 16);
++            mrs_y = mb_xy - (mb_x & 1);
++        }
++        if (!(mb_x & 3) && mb_x + 3 < h->mb_width && !(keep & 4)) {
++            mrs_claim(dest_cb, sl->uvlinesize, 8);
++            mrs_claim(dest_cr, sl->uvlinesize, 8);
++            mrs_c = mb_xy - (mb_x & 3);
++        }
++    } else {
+     h->vdsp.prefetch(dest_y  + (sl->mb_x & 3) * 4 * sl->linesize   + (64 << PIXEL_SHIFT), sl->linesize,       4);
+     h->vdsp.prefetch(dest_cb + (sl->mb_x & 7)     * sl->uvlinesize + (64 << PIXEL_SHIFT), dest_cr - dest_cb, 2);
++    }
+ 
+     h->list_counts[mb_xy] = sl->list_count;
+ 
+@@ -245,6 +269,8 @@
+             }
+         }
+     }
++    if (ff_mrs_mb)
++        ff_mrs_mb(h, sl, dest_y, dest_cb, dest_cr);
+ }
+ 
+ #if !SIMPLE || BITS == 8
+diff -ru a/libavcodec/h264_mvpred.h b/libavcodec/h264_mvpred.h
+--- a/libavcodec/h264_mvpred.h
++++ b/libavcodec/h264_mvpred.h
+@@ -928,6 +928,57 @@
+     sl->neighbor_transform_size = !!IS_8x8DCT(top_type) + !!IS_8x8DCT(left_type[LTOP]);
+ }
+ 
++extern int ff_mrs_claim, ff_mrs_still;
++
++/* MRS: n bytes of v, 16-byte aligned. If the n after them are written too, their cache lines are
++   made instead of read from RAM. */
++static av_always_inline void mrs_fill(void *to, uint32_t v, int n, int twice)
++{
++    uint8_t *p = to;
++#if ARCH_PPC
++    if (twice && !((uintptr_t)p & 31))
++        for (int i = 0; i < 2 * n; i += 32)
++            __asm__ volatile("dcbz 0,%0" :: "r"(p + i) : "memory");
++#endif
++    for (int i = 0; i < n; i += 4) {
++        AV_WN32A(p + i, v);
++        __asm__ volatile("" ::: "memory"); /* else the compiler makes it a memset() call again */
++    }
++}
++
++/* MRS: a P_SKIP in a progressive picture that did not move, or as its neighbours to the left and above did:
++   the easy cases of pred_pskip_motion(). */
++static av_always_inline int mrs_skip_easy(const H264Context *h, H264SliceContext *sl, int twice)
++{
++    const int mb_xy = sl->mb_xy, top = mb_xy - h->mb_stride, b_stride = h->b_stride;
++    const int8_t *ref = h->cur_pic.ref_index[0];
++    int16_t (*mv)[2]  = h->cur_pic.motion_val[0] + 4 * sl->mb_x + 4 * sl->mb_y * b_stride;
++    const int left_type = h->slice_table[mb_xy - 1] == sl->slice_num ? h->cur_pic.mb_type[mb_xy - 1] : 0;
++    const int top_type  = h->slice_table[top]       == sl->slice_num ? h->cur_pic.mb_type[top]       : 0;
++
++    uint32_t v = 0;
++
++    if (left_type && top_type) {
++        const int l = USES_LIST(left_type, 0) ? ref[4 * mb_xy - 3] : -1;
++        const int t = USES_LIST(top_type, 0)  ? ref[4 * top + 2]   : -1;
++        const uint32_t a = AV_RN32A(mv[-1]), b = AV_RN32A(mv[-b_stride]);
++
++        if ((l | a) && (t | b)) {
++            if ((l | t) || a != b)
++                return 0;
++            v = a; /* the median of two that are the same and any third */
++        }
++    }
++    for (int i = 0; i < 4; i++)
++        mrs_fill(mv[i * b_stride], v, 16, twice);
++    AV_WN32A(&h->cur_pic.ref_index[0][4 * mb_xy], 0);
++    /* All that a 16x16 block's motion compensation looks at. */
++    sl->ref_cache[0][scan8[0]] = 0;
++    AV_WN32A(sl->mv_cache[0][scan8[0]], v);
++    ff_mrs_still = !v;
++    return 1;
++}
++
+ /**
+  * decodes a P_SKIP or B_SKIP macroblock
+  */
+@@ -936,11 +987,22 @@
+     const int mb_xy = sl->mb_xy;
+     int mb_type     = 0;
+ 
+-    memset(h->non_zero_count[mb_xy], 0, 48);
++    const int twice = ff_mrs_claim && sl->mb_skip_run > 0 && sl->mb_x + 1 < h->mb_width; /* the next one too */
++
++    mrs_fill(h->non_zero_count[mb_xy], 0, 48, twice);
+ 
+     if (MB_FIELD(sl))
+         mb_type |= MB_TYPE_INTERLACED;
+ 
++    if (sl->slice_type_nos == AV_PICTURE_TYPE_P && h->picture_structure == PICT_FRAME && !FRAME_MBAFF(h) &&
++        !CABAC(h) && mrs_skip_easy(h, sl, twice)) {
++        h->cur_pic.mb_type[mb_xy]      = MB_TYPE_16x16 | MB_TYPE_P0L0 | MB_TYPE_P1L0 | MB_TYPE_SKIP;
++        h->cur_pic.qscale_table[mb_xy] = sl->qscale;
++        h->slice_table[mb_xy]          = sl->slice_num;
++        sl->prev_mb_skipped            = 1;
++        return;
++    }
++
+     if (sl->slice_type_nos == AV_PICTURE_TYPE_B) {
+         // just for fill_caches. pred_direct_motion will set the real mb_type
+         mb_type |= MB_TYPE_L0L1 | MB_TYPE_DIRECT2 | MB_TYPE_SKIP;
+@@ -955,6 +1017,7 @@
+ 
+         fill_decode_neighbors(h, sl, mb_type);
+         pred_pskip_motion(h, sl);
++        ff_mrs_still = !AV_RN32A(sl->mv_cache[0][scan8[0]]);
+     }
+ 
+     write_back_motion(h, sl, mb_type);
+diff -ru a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -2547,6 +2547,9 @@
+     }
+ }
+ 
++extern int ff_mrs_still;
++void ff_mrs_skip_run(const H264Context *h, H264SliceContext *sl);
++
+ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+ {
+     H264SliceContext *sl = arg;
+@@ -2678,8 +2681,13 @@
+ 
+             ret = ff_h264_decode_mb_cavlc(h, sl);
+ 
+-            if (ret >= 0)
++            if (ret >= 0) {
++                const int still = ff_mrs_still;
++
+                 ff_h264_hl_decode_mb(h, sl);
++                if (still && sl->mb_skip_run > 0)
++                    ff_mrs_skip_run(h, sl);
++            }
+ 
+             // FIXME optimal? or let mb_decode decode 16x32 ?
+             if (ret >= 0 && FRAME_MBAFF(h)) {
+diff -ru a/libavcodec/ppc/h264chroma_init.c b/libavcodec/ppc/h264chroma_init.c
+--- a/libavcodec/ppc/h264chroma_init.c
++++ b/libavcodec/ppc/h264chroma_init.c
+@@ -35,7 +35,9 @@
+ #define OP_U8_ALTIVEC                          PUT_OP_U8_ALTIVEC
+ #define PREFIX_h264_chroma_mc8_altivec         put_h264_chroma_mc8_altivec
+ #define PREFIX_h264_chroma_mc8_num             altivec_put_h264_chroma_mc8_num
++#define MRS_PUT
+ #include "h264chroma_template.c"
++#undef MRS_PUT
+ #undef OP_U8_ALTIVEC
+ #undef PREFIX_h264_chroma_mc8_altivec
+ #undef PREFIX_h264_chroma_mc8_num
+diff -ru a/libavcodec/ppc/h264chroma_template.c b/libavcodec/ppc/h264chroma_template.c
+--- a/libavcodec/ppc/h264chroma_template.c
++++ b/libavcodec/ppc/h264chroma_template.c
+@@ -113,6 +113,14 @@
+                                            ptrdiff_t stride, int h,
+                                            int x, int y)
+ {
++#ifdef MRS_PUT
++    if (!(x | y)) { /* whole pixels: scrolling */
++        struct w2 { uint32_t a, b; } __attribute__((packed, may_alias));
++        for (; h > 0; h--, dst += stride, src += stride)
++            *(struct w2 *)dst = *(const struct w2 *)src;
++        return;
++    }
++#endif
+     DECLARE_ALIGNED(16, signed int, ABCD)[4] =
+                         {((8 - x) * (8 - y)),
+                          ((    x) * (8 - y)),
+diff -ru a/libavcodec/ppc/hpeldsp_altivec.c b/libavcodec/ppc/hpeldsp_altivec.c
+--- a/libavcodec/ppc/hpeldsp_altivec.c
++++ b/libavcodec/ppc/hpeldsp_altivec.c
+@@ -45,6 +45,21 @@
+     register ptrdiff_t line_size_3 = line_size + line_size_2;
+     register ptrdiff_t line_size_4 = line_size * (1 << 2);
+ 
++    if (!(((uintptr_t)pixels | line_size) & 15)) { /* MRS: scrolled up or down */
++        for (i = 0; i < h; i += 4) {
++            pixelsv1  = vec_ld(0, pixels);
++            pixelsv1B = vec_ld(line_size, pixels);
++            pixelsv1C = vec_ld(line_size_2, pixels);
++            pixelsv1D = vec_ld(line_size_3, pixels);
++            vec_st(pixelsv1, 0, block);
++            vec_st(pixelsv1B, line_size, block);
++            vec_st(pixelsv1C, line_size_2, block);
++            vec_st(pixelsv1D, line_size_3, block);
++            pixels += line_size_4;
++            block  += line_size_4;
++        }
++        return;
++    }
+ // hand-unrolling the loop by 4 gains about 15%
+ // mininum execution time goes from 74 to 60 cycles
+ // it's faster than -funroll-loops, but using

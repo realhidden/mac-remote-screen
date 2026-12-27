@@ -1,0 +1,8 @@
+#!/bin/sh
+# powerd(8) runs this for the power button: power_button <device> pressed|released.
+# A press powers the appliance off, as stock NetBSD's script does (there was none here, so the
+# button did nothing).
+case "$2" in
+pressed) /sbin/shutdown -p now "power button" ;;
+esac
+exit 0

@@ -1,0 +1,22 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Toolchain: clang+lld for ELF linking, nasm for OpenH264 asm, Rust
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang lld nasm curl ca-certificates xz-utils \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+    && . $HOME/.cargo/env \
+    && rustup target add x86_64-unknown-netbsd \
+    # Tier-3 targets (i686, powerpc) have no prebuilt std: nightly + rust-src + -Zbuild-std.
+    && rustup toolchain install nightly --profile minimal -c rust-src \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+ENV PATH="/root/.cargo/bin:${PATH}"
+WORKDIR /build
+
+# Symlink for cc (cargo expects `cc` in PATH; clang provides it)
+RUN ln -sf /usr/bin/clang /usr/local/bin/cc \
+    && ln -sf /usr/bin/clang++ /usr/local/bin/c++
+
+CMD ["bash"]
