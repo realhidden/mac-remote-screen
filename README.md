@@ -14,7 +14,7 @@ Turns an old Mac into a second screen for a new one. The old Mac starts from a U
 
 ## Get it running
 
-You need a Mac with macOS 14 or later for the app, and a USB stick of 1 GB or more.
+You need a Mac with Apple silicon and macOS 14 or later for the app, and a USB stick of 1 GB or more.
 
 1. Download `MacRemoteScreen.zip` from [Releases](../../releases), unpack it, and move the app to Applications.
 2. The app is **not notarized**, so macOS blocks its first start. In Terminal:
