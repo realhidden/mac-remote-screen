@@ -252,9 +252,9 @@ Their firmware: `driver/firmware/README.md`.
 `release.sh` builds a stick without WiFi settings, keys or firmware that is not ours to pass on, and refuses one that has them
 (`release-check.py`). The kernels come first, into `$J/kout`, `kout-i386` and `kout-macppc` (`KOUT=` names another set). It leaves in `out/release`:
 
-- `MacRemoteScreen-stick.img.xz`: the Mac app has it inside and writes it (Settings > USB Stick). WiFi, an ssh key and
+- `MacRemoteScreen-stick.img.xz`: the Mac app has it inside and writes it (Settings > Other Macs). WiFi, an ssh key and
   firmware go into a partition of their own, `mrs-setup`, and every system on the stick takes them over when it starts.
-- `netboot.efi`, `netbsd*.xz`, `netroot*.xz`: what Intel Macs get over the network (Settings > Network Start).
+- `netboot.efi`, `netbsd*.xz`, `netroot*.xz`: what Intel Macs get over the network (the same page). The settings go along, behind the root.
 
 Tests: `tests/qemu-stick.py`, `tests/qemu-netboot.py`.
 

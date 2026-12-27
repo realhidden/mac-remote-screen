@@ -67,7 +67,8 @@ fi
 
 # WiFi, ssh key and firmware the Mac app left on the stick (client/src/setup.rs). Not for an
 # installed system: what it has came along when it was installed.
-if [ "$usbroot" = 1 ]; then
+# Started over the network, they are in memory behind the root.
+if [ "$usbroot" = 1 ] || [ "${rdev#md}" != "$rdev" ]; then
     case "$rdev" in dk*) stick=$(dmesg | sed -n "s/^.*$rdev at \(sd[0-9]*\)[ :].*/\1/p" | tail -1) ;; *) stick=${rdev%?} ;; esac
     msg=$(/usr/local/bin/mrsd --setup "$stick" 2>&1)
     [ -n "$msg" ] && log "$msg"

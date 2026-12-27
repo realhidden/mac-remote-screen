@@ -25,7 +25,7 @@ You need a Mac with Apple silicon and macOS 14 or later for the app, and a USB s
 
    This resolves "MacRemoteScreen is damaged and can't be opened" and "Apple could not verify MacRemoteScreen is free of malware".
 3. Open it. It lives in the menu bar. Allow **Screen Recording** when macOS asks, and **Accessibility** if you want the other Mac's keyboard and trackpad to work here.
-4. Settings > **USB Stick**: choose the stick, fill in your WiFi if the old Mac should join by itself, and write it.
+4. Settings > **Other Macs**: fill in your WiFi if the old Mac should join by itself (**Fill from Keychain** gets the password), choose the stick, and write it.
 5. Start the old Mac holding **Option (⌥)** and choose the stick.
 6. It shows up in the app by its name. Turn it on.
 
@@ -37,7 +37,7 @@ macOS asks for Screen Recording again after an update, because the app has no Ap
 
 ### Start over the network
 
-Settings > **Network Start** lets Intel Macs on a cable start from the app, without a stick: hold Option and choose "MacRemoteScreen (Network)", or hold N. It is new and has only run in an emulator so far.
+Settings > **Other Macs** also lets Intel Macs on a cable start from the app, without a stick: hold Option and choose "MacRemoteScreen (Network)", or hold N. They get the same WiFi, ssh key and firmware as a stick, and the log on that page shows how far they are. It is new: tried on one MacBook Air 2012 with a USB network adapter so far.
 
 ### If something does not work
 
@@ -62,6 +62,8 @@ A USB Ethernet adapter helps wherever the built-in WiFi does not work.
 ## Privacy
 
 The picture, sound and input go straight between the two Macs on your network, **without encryption**. Do not use it on a network you do not trust; Tailscale encrypts it. There is no account and no server.
+
+At every start and once a day the app asks GitHub whether there is a newer version, and tells you. It sends nothing about you or your Mac, and you can turn it off in Settings > General.
 
 WiFi firmware belongs to Broadcom and the camera's to Apple. Neither is in this repository or the stick image: the app fetches it from its owners' own packages (`driver/firmware`).
 

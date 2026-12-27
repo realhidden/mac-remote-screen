@@ -1,6 +1,13 @@
 import XCTest
 @testable import NetBoot
 
+private final class Notes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var list: [String] = []
+    var all: [String] { lock.withLock { list } }
+    func add(_ s: String) { lock.withLock { list.append(s) } }
+}
+
 final class NetBootTests: XCTestCase {
     private func inform(_ apple: [UInt8], vendor: String = "AAPLBSDPC/i386/MacBookPro9,2", client: [UInt8] = [127, 0, 0, 1]) -> Data {
         var p = [UInt8](repeating: 0, count: 236)
@@ -62,17 +69,21 @@ final class NetBootTests: XCTestCase {
         let env = ProcessInfo.processInfo.environment
         guard let folder = env["MRS_NETBOOT"], let flag = env["MRS_NETBOOT_FLAG"] else { throw XCTSkip("only for tests/qemu-netboot.py") }
         let base = UInt16(20000 + getpid() % 20000)
-        let s = NetBootServer(files: try NetBootFiles(folder: URL(filePath: folder)), name: "x", ports: (base, base + 1, 4969)) { print("netboot: \($0)") }
+        var files = try NetBootFiles(folder: URL(filePath: folder))
+        files.setup = try env["MRS_NETBOOT_SETUP"].map { try Data(contentsOf: URL(filePath: $0)) }
+        let s = NetBootServer(files: files, name: "x", ports: (base, base + 1, 4969), at: [127, 0, 0, 1]) { print("netboot: \($0)") }
+        s.loaded[[127, 0, 0, 1]] = Date()       // the emulator's own TFTP had the loader
         try s.start()
-        try "ready".write(toFile: flag, atomically: true, encoding: .utf8)
+        setvbuf(stdout, nil, _IOLBF, 0)
+        try "\(getpid())".write(toFile: flag, atomically: true, encoding: .utf8)
         while FileManager.default.fileExists(atPath: flag) { Thread.sleep(forTimeInterval: 0.2) }
         s.stop()
     }
 
     func testServesEverythingOverRealSockets() throws {
         let loader = Data((0..<5000).map { UInt8(truncatingIfNeeded: $0 / 7) }), root = Data((0..<40_000).map { UInt8(truncatingIfNeeded: $0 / 5) })
-        let base = UInt16(20000 + getpid() % 20000)
-        let s = NetBootServer(files: NetBootFiles(loader: loader, blocks: ["netroot.xz": root]), name: "x", ports: (base, base + 1, base + 2)) { _ in }
+        let base = UInt16(20000 + getpid() % 20000), notes = Notes()
+        let s = NetBootServer(files: NetBootFiles(loader: loader, blocks: ["netroot.xz": root]), name: "x", ports: (base, base + 1, base + 2)) { if case .note(_, let n) = $0 { notes.add(n) } }
         try s.start()
         defer { s.stop() }
         XCTAssertThrowsError(try NetBootServer(files: NetBootFiles(loader: loader, blocks: [:]), name: "y", ports: (base, base + 3, base + 4)) { _ in }.start())
@@ -112,6 +123,11 @@ final class NetBootTests: XCTestCase {
             }
         }
         XCTAssertEqual(got, root)
+        XCTAssertTrue(notes.all.contains { $0.hasPrefix("Has netroot.xz") }, "\(notes.all)")
+        // The settings go to a Mac that got the loader from here, as this one did.
+        s.use(setup: Data("secret".utf8))
+        ask(0, 16, "mrs-setup")
+        XCTAssertEqual(try XCTUnwrap(Address.receive(fd)).0.dropFirst(12), Data("secret".utf8))
         ask(0, 16, "../secret")
         XCTAssertEqual(try XCTUnwrap(Address.receive(fd)).0, Data("MRSD".utf8) + [0, 0, 0, 0, 255, 255, 255, 255])
     }

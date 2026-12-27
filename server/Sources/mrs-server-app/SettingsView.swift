@@ -14,10 +14,8 @@ struct SettingsView: View {
         TabView {
             ScreensTab(manager: manager)
                 .tabItem { Label("Screens", systemImage: "display.2") }
-            StickTab()
-                .tabItem { Label("USB Stick", systemImage: "externaldrive") }
-            NetworkTab()
-                .tabItem { Label("Network Start", systemImage: "network") }
+            OtherMacsTab()
+                .tabItem { Label("Other Macs", systemImage: "laptopcomputer") }
             GeneralTab(manager: manager)
                 .tabItem { Label("General", systemImage: "gearshape") }
         }
@@ -235,6 +233,7 @@ private struct AddByAddress: View {
 
 private struct GeneralTab: View {
     @ObservedObject var manager: SessionManager
+    @ObservedObject private var updates = Updates.shared
     @AppStorage("mrs.server.refreshRate") private var refreshRate = 60
 
     var body: some View {
@@ -257,8 +256,19 @@ private struct GeneralTab: View {
                 LabeledContent("Version", value: AppVersion.version)
                 LabeledContent("Built", value: AppVersion.built)
                 LabeledContent("Commit", value: AppVersion.commit)
+                LabeledContent("Project") { Link("github.com/realhidden/mac-remote-screen", destination: Updates.project) }
             }
             .textSelection(.enabled)
+            Section("Updates") {
+                Toggle("Look for a new version every day", isOn: $updates.on)
+                HStack {
+                    Text(updates.status.isEmpty ? "Asks GitHub, and sends nothing about this Mac." : updates.status)
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    if updates.newer != nil { Button("Download…") { updates.open() } }
+                    Button("Check Now") { Task { await updates.check() } }.disabled(updates.busy)
+                }
+            }
             Section("Diagnostics") {
                 Button("Copy Diagnostics") {
                     let report = manager.diagnosticsReport()

@@ -28,7 +28,7 @@
 static EFI_GUID sfs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
 static EFI_GUID finfo_guid = EFI_FILE_INFO_ID;
 
-struct efifs_netfile efifs_net[2];
+struct efifs_netfile efifs_net[2], efifs_setup;
 
 static struct efifs_netfile *
 net_find(const char *path)
@@ -192,6 +192,13 @@ efifs_open(const char *path, struct open_file *f)
 		e->size = nf->size;
 		e->pages = nf->pages;
 		unxz(e);
+		/* Behind the file system, which does not look there; unpacking left room. */
+		if (nf == &efifs_net[1] && efifs_setup.data != 0 &&
+		    e->size + efifs_setup.size <= (UINT64)e->pages * EFI_PAGE_SIZE) {
+			memcpy((UINT8 *)(uintptr_t)e->data + e->size, (void *)(uintptr_t)efifs_setup.data, efifs_setup.size);
+			e->size += efifs_setup.size;
+			efifs_setup.data = 0;
+		}
 		/* Opened more than once (exec.c asks for its size first): keep what was unpacked. */
 		nf->data = e->data;
 		nf->size = e->size;

@@ -14,6 +14,13 @@ public struct StickSetup {
             self.password = password
         }
 
+        /// A network whose key was kept, so the password need not be.
+        public init(name: String, key: String) {
+            self.init(name: name, password: "")
+            kept = key
+        }
+        private var kept = ""
+
         /// What is wrong with it, or nil.
         public var problem: String? {
             if name.isEmpty { return "Enter the name of the WiFi network." }
@@ -24,8 +31,8 @@ public struct StickSetup {
         }
 
         /// The network's key as WPA2 derives it, so the password itself is not on the stick.
-        var key: String {
-            guard !password.isEmpty else { return "" }
+        public var key: String {
+            guard !password.isEmpty else { return kept }
             var out = [UInt8](repeating: 0, count: 32)
             let salt = [UInt8](name.utf8)
             CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), password, password.utf8.count, salt, salt.count,

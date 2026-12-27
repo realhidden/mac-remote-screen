@@ -781,7 +781,7 @@ impl Standby {
         }
         y += 12 * uu;
         cv.text(mid, y, "\u{a9} 2026 Zsombor Paróczi", u, SOFT);
-        cv.text(mid, y + 13 * uu, "github.com/realhidden", u, FG);
+        cv.text(mid, y + 13 * uu, "github.com/realhidden/mac-remote-screen", u, FG);
         keycap::draw(cv, w - margin, h - top / 2, u, &[hint(&["Esc"], "close")]);
     }
 

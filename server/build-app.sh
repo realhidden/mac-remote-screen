@@ -23,8 +23,9 @@ cp "$(swift build -c release --show-bin-path)/mrs-vdhost" "$APP/Contents/MacOS/m
 
 # Settings installs it into /Library when asked (MicDriverInstaller).
 mkdir -p "$APP/Contents/Resources"
+cp Icon/AppIcon.icns "$APP/Contents/Resources/"      # Icon/make-icon.swift
 MicDriver/build.sh "$PWD/$APP/Contents/Resources"
-# Settings > USB Stick: the packed stick (image/netbsd/storm/release.sh) and the firmware's recipe.
+# Settings > Other Macs: the packed stick (image/netbsd/storm/release.sh) and the firmware's recipe.
 cp ../driver/firmware/recipe.json "$APP/Contents/Resources/firmware-recipe.json"
 STICK=${MRS_STICK:-../image/netbsd/storm/out/release/MacRemoteScreen-stick.img}
 if [ -f "$STICK.xz" ]; then
@@ -33,7 +34,7 @@ else
     echo "note: no stick image at $STICK.xz; the app will not be able to write sticks"
 fi
 
-# Settings > Network Start.
+# And what Macs that start over the network get.
 NET=$(dirname "$STICK")
 if [ -f "$NET/netroot32.xz" ]; then
     mkdir -p "$APP/Contents/Resources/netboot"
@@ -49,6 +50,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <dict>
     <key>CFBundleExecutable</key><string>MacRemoteScreen</string>
     <key>CFBundleIdentifier</key><string>hu.hidden.macremotescreen</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleName</key><string>MacRemoteScreen</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${MRS_VERSION:-0.4.0}</string>

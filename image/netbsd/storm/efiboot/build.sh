@@ -20,7 +20,7 @@ for flavor in silent verbose; do
     if [ "$flavor" = silent ]; then FLAGS=AB_SILENT; TMO=0; else FLAGS=AB_VERBOSE; TMO=3; fi
     git -C "$SRC" checkout -- sys/arch/i386/stand/efiboot/boot.c sys/arch/i386/stand/efiboot/devopen.c \
         sys/arch/i386/stand/efiboot/Makefile.efiboot sys/arch/i386/stand/efiboot/eficons.c \
-        sys/arch/i386/stand/lib/exec.c sys/arch/i386/stand/efiboot/efiboot.c
+        sys/arch/i386/stand/lib/exec.c sys/arch/i386/stand/efiboot/efiboot.c sys/arch/i386/stand/efiboot/efinet.c
     # efifs: a kernel that sits on a volume the firmware can read (HFS+ on Apple) is loaded
     # through the firmware's file system instead of a libsa driver. Falls through otherwise.
     cp "$(dirname "$0")/efifs.c" "$(dirname "$0")/efifs.h" "$(dirname "$0")/efinetload.c" "$EFI/"
@@ -183,6 +183,18 @@ once(r'^\t\tbootit\(names\[currname\]\[1\], AB_VERBOSE\);$',
      '\t\tbootit(names[currname][1], MRS_BOOTFLAGS);')
 open(path, "w").write(t)
 PY
+    # A packet the card cannot send (no link yet) must not stop the loader for good.
+    python3 - "$EFI/efinet.c" <<'PY'
+import sys
+c = open(sys.argv[1]).read()
+def rep(a, b):
+    global c
+    assert c.count(a) == 1, a
+    c = c.replace(a, b, 1)
+rep("\t/* Wait for the buffer to be transmitted */\n\tdo {\n", "\t/* Wait for the buffer to be transmitted */\n\tsatime_t t = getsecs();\n\tdo {\n")
+rep("\t} while (!EFI_ERROR(status) && buf == NULL);\n", "\t} while (!EFI_ERROR(status) && buf == NULL && getsecs() - t < 2);\n")
+open(sys.argv[1], "w").write(c)
+PY
     for target in bootx64 bootia32; do
         say "$flavor $target"
         ( cd "$EFI/$target" && "$NBMAKE" cleandir >/dev/null 2>&1 || true
@@ -193,6 +205,6 @@ PY
 done
 git -C "$SRC" checkout -- sys/arch/i386/stand/efiboot/boot.c sys/arch/i386/stand/efiboot/devopen.c \
     sys/arch/i386/stand/efiboot/Makefile.efiboot sys/arch/i386/stand/efiboot/eficons.c \
-        sys/arch/i386/stand/lib/exec.c sys/arch/i386/stand/efiboot/efiboot.c
+        sys/arch/i386/stand/lib/exec.c sys/arch/i386/stand/efiboot/efiboot.c sys/arch/i386/stand/efiboot/efinet.c
 rm -f "$EFI/efifs.c" "$EFI/efifs.h" "$EFI/efinetload.c" "$EFI/efiuga.c" "$EFI/efiuga.h" "$EFI"/xz_*.c "$EFI"/xz_*.h "$EFI/xz.h"
 ls -la /work/efi-mrs/*/

@@ -3,7 +3,14 @@ import Foundation
 /// What a Mac needs to start over the network, from the app's bundle (image/netbsd/storm/release.sh).
 public struct NetBootFiles {
     let loader: Data
-    let blocks: [String: Data]
+    private(set) var blocks: [String: Data]
+
+    /// StickSetup.encoded(): WiFi, ssh key and firmware for the Macs that start from here.
+    public var setup: Data? {
+        get { blocks[Self.setupName] }
+        set { blocks[Self.setupName] = newValue }
+    }
+    static let setupName = "mrs-setup"
 
     public init(folder: URL) throws {
         func read(_ n: String) throws -> Data { try Data(contentsOf: folder.appending(path: n), options: .mappedIfSafe) }
@@ -29,18 +36,28 @@ public struct NetBootFiles {
         return d
     }
 
-    /// One request of the loader's own protocol: the packets to send back.
-    func answer(_ request: Data) -> [Data] {
-        let b = [UInt8](request)
-        guard b.count > 12, b.prefix(4).elementsEqual("MRSG".utf8) else { return [] }
-        func be32(_ at: Int) -> Int { b[at..<at + 4].reduce(0) { $0 << 8 | Int($1) } }
-        let first = be32(4), count = min(be32(8), 64)
+    /// One request of the loader's own protocol.
+    struct Request {
+        let first: Int, count: Int, name: String
+        init?(_ d: Data) {
+            let b = [UInt8](d)
+            guard b.count > 12, b.prefix(4).elementsEqual("MRSG".utf8) else { return nil }
+            func be32(_ at: Int) -> Int { b[at..<at + 4].reduce(0) { $0 << 8 | Int($1) } }
+            first = be32(4)
+            count = min(be32(8), 64)
+            name = String(decoding: b[12...].prefix { $0 != 0 }, as: UTF8.self)
+        }
+    }
+
+    /// The packets to send back.
+    func answer(_ r: Request) -> [Data] {
+        let first = r.first, count = r.count
         func head(_ block: Int, _ size: UInt32) -> Data {
             var d = Data("MRSD".utf8)
             for v in [UInt32(truncatingIfNeeded: block), size] { withUnsafeBytes(of: v.bigEndian) { d.append(contentsOf: $0) } }
             return d
         }
-        guard let f = blocks[String(decoding: b[12...].prefix { $0 != 0 }, as: UTF8.self)] else { return [head(first, .max)] }
+        guard let f = blocks[r.name] else { return [head(first, .max)] }
         return (first..<first + count).compactMap { n in
             let at = n * 1024
             guard at < f.count else { return nil }

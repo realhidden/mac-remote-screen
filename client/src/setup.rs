@@ -171,6 +171,15 @@ fn apply(root: &Path, entries: &Entries) -> io::Result<()> {
     Ok(())
 }
 
+/// Where the app's network start leaves it: in the memory disk, right behind the file system.
+fn find_behind(disk: &[u8]) -> Option<Vec<u8>> {
+    (0..disk.len() / 512).rev().map(|i| &disk[i * 512..]).find_map(|b| {
+        let len = if b.starts_with(MAGIC) { be32(&b[16..]) as usize } else { return None };
+        let body = b.get(24..24 + len)?;
+        (crc32(body) == be32(&b[20..])).then(|| body.to_vec())
+    })
+}
+
 /// Copy the setup on `disk` into `root`. The number of entries, or None when there is nothing new.
 pub fn run(disk: &mut (impl Read + Seek), root: &Path) -> io::Result<Option<usize>> {
     let Some((start, blocks)) = find(disk)? else { return Ok(None) };
@@ -196,12 +205,21 @@ pub fn run(disk: &mut (impl Read + Seek), root: &Path) -> io::Result<Option<usiz
     Ok(Some(entries.len()))
 }
 
-/// `mrsd --setup sd0`. The whole disk is partition d on Intel and c on PowerPC.
+/// `mrsd --setup sd0`, or md0: a root in memory, which is new at every start. The whole disk is partition d on Intel and c on PowerPC.
 pub fn main(disk: &str) -> i32 {
     for part in ["d", "c"] {
         let Ok(mut f) = fs::File::open(format!("/dev/r{disk}{part}")) else { continue };
-        match run(&mut f, Path::new("/")) {
-            Ok(Some(n)) => println!("setup: {n} things from the stick's settings"),
+        let done = if disk.starts_with("md") {
+            let mut all = Vec::new();
+            f.read_to_end(&mut all).and_then(|_| match find_behind(&all) {
+                Some(body) => parse(&body).and_then(|e| apply(Path::new("/"), &e).map(|_| Some(e.len()))),
+                None => Ok(None),
+            })
+        } else {
+            run(&mut f, Path::new("/"))
+        };
+        match done {
+            Ok(Some(n)) => println!("setup: {n} things from the Mac app's settings"),
             Ok(None) => continue,
             Err(e) => {
                 println!("setup: {e}");
@@ -248,6 +266,18 @@ mod tests {
         let _ = fs::remove_dir_all(&r);
         fs::create_dir_all(r.join("etc")).unwrap();
         r
+    }
+
+    #[test]
+    fn network_start_leaves_it_behind_the_root() {
+        let d = disk(&[("ssh", b"k")]);
+        let blob = &d[512 * 16..512 * 17];
+        let mut all = vec![7u8; 512 * 9];
+        all[512..528].copy_from_slice(MAGIC); // this very program is in the root as well
+        assert_eq!(find_behind(&all), None);
+        all.extend(blob);
+        assert_eq!(parse(&find_behind(&all).unwrap()).unwrap(), vec![("ssh".to_string(), b"k".to_vec())]);
+        assert_eq!(find_behind(&[]), None);
     }
 
     #[test]

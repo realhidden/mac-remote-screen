@@ -9,6 +9,7 @@ import SwiftUI
 /// (a screen appearing, a session starting) are the only things that update it.
 struct MenuContent: View {
     @ObservedObject var manager: SessionManager
+    @ObservedObject private var updates = Updates.shared
 
     var body: some View {
         Group {
@@ -38,6 +39,7 @@ struct MenuContent: View {
             Button("Settings…") { SettingsWindow.show() }
                 .keyboardShortcut(",", modifiers: .command)
             Text(AppVersion.summary)
+            if let v = updates.newer { Button("Get Version \(v)…") { updates.open() } }
             Button("Quit MacRemoteScreen") { NSApp.terminate(nil) }
                 .keyboardShortcut("q", modifiers: .command)
         }

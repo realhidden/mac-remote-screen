@@ -38,7 +38,7 @@ final class DisplaySession: ObservableObject, Identifiable {
     private let injector = InputInjector()
     private var modeTimer: Timer?
     /// Called when the session ends by itself; whether it had been streaming for a while.
-    var onFail: ((Bool) -> Void)?
+    var onFail: ((_ lasted: Bool, _ unreachable: Bool) -> Void)?
     private var streamingSince: Date?
     /// The stream mirrors a real display right now (input then drives that display, and the
     /// Mac's sound goes to the screen).
@@ -108,11 +108,11 @@ final class DisplaySession: ObservableObject, Identifiable {
             print("[session \(label)] connected to client")
             createDisplayAndStream()
         case .failed(let error):
-            fail("connection failed: \(error)")
+            fail("connection failed: \(error)", unreachable: true)
         case .waiting(let error):
             // Nobody listening (the screen is restarting its client). The connection would wait for
             // a network change, not for the screen; failing it lets the manager try again.
-            fail("cannot reach the screen: \(error)")
+            fail("cannot reach it yet, trying again (\(error.localizedDescription))", unreachable: true)
         case .cancelled:
             break
         default:
@@ -233,13 +233,13 @@ final class DisplaySession: ObservableObject, Identifiable {
         statusDetail = "disconnected"
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, unreachable: Bool = false) {
         guard state != .failed else { return }
         NSLog("[session %@] FAILED: %@", label, message)
         teardown()
         state = .failed
         statusDetail = message
-        onFail?(streamingSince.map { Date().timeIntervalSince($0) > 30 } ?? false)
+        onFail?(streamingSince.map { Date().timeIntervalSince($0) > 30 } ?? false, unreachable)
     }
 
     private func teardown() {

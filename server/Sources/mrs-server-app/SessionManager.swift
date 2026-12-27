@@ -174,8 +174,8 @@ final class SessionManager: ObservableObject {
                                      allowInput: s.allowInput, invertScroll: s.invertScroll,
                                      pointerPermille: s.pointerPermille, audio: s.audio, mic: s.mic, micDevice: s.micDevice, camera: s.camera,
                                      refreshRate: refreshRate)
-        session.onFail = { [weak self, weak session] lasted in
-            if let self, let session { self.retryLater(session, lasted: lasted) }
+        session.onFail = { [weak self, weak session] lasted, unreachable in
+            if let self, let session { self.retryLater(session, lasted: lasted, unreachable: unreachable) }
         }
         sessions.append(session)
         session.start()
@@ -185,14 +185,15 @@ final class SessionManager: ObservableObject {
     private static let maxRetries = 15
 
     /// A screen that restarts its client quickly drops the connection but never leaves the list, so
-    /// `browsePassCompleted` sees nothing come back. Try again while it is listed, for half a minute.
-    private func retryLater(_ session: DisplaySession, lasted: Bool) {
+    /// `browsePassCompleted` sees nothing come back. Try again while it is listed: for half a minute,
+    /// and more slowly for as long as it takes when the network does not reach it (yet).
+    private func retryLater(_ session: DisplaySession, lasted: Bool, unreachable: Bool) {
         let id = session.display.id
         let tried = lasted ? 0 : retries[id, default: 0]
-        guard tried < Self.maxRetries else { return }
+        guard unreachable || tried < Self.maxRetries else { return }
         retries[id] = tried + 1
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .seconds(tried < Self.maxRetries ? 2 : 10))
             guard let self, let now = self.sessions.first(where: { $0.id == session.id }), now.state == .failed,
                   let display = self.foundDisplays.first(where: { $0.id == id }) else { return }
             self.connect(to: display)
@@ -210,6 +211,7 @@ final class SessionManager: ObservableObject {
     }
 
     func disconnect(_ session: DisplaySession) {
+        retries[session.display.id] = nil
         session.disconnect()
         sessions.removeAll { $0.id == session.id }
     }

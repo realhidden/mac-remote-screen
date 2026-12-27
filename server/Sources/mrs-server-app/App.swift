@@ -18,7 +18,7 @@ struct MacRemoteScreenApp: App {
         let m = SessionManager()
         _manager = StateObject(wrappedValue: m)
         SettingsWindow.manager = m
-        _ = NetBootModel.shared     // starts it if it was left on
+        NetBootModel.shared.watch(m)     // starts it if it was left on
     }
 
     var body: some Scene {
@@ -68,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Screen Recording permission surfaces as black frames; nudge once.
         CGRequestScreenCaptureAccess()
+        Task { @MainActor in Updates.shared.start() }
         // `--open-settings`: show the settings window at launch (tests, and a shortcut).
         if CommandLine.arguments.contains("--open-settings") {
             Task { @MainActor in SettingsWindow.show() }
