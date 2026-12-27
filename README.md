@@ -89,4 +89,4 @@ cargo test && (cd server && swift test)
 
 ## Licence
 
-GPL 2.0 or later, see `LICENSE`. Parts by others keep theirs: `THIRD-PARTY.md`.
+GPL 2.0 or later, see `LICENSE`: whoever passes on a changed version passes on its source too. Parts by others keep theirs: `THIRD-PARTY.md`. Before you send code: `CONTRIBUTING.md`.
