@@ -184,9 +184,6 @@ fi
             n=0
             while [ $n -lt 30 ] && ! ifconfig bwn_pci0 >/dev/null 2>&1; do sleep 1; n=$((n+1)); done
             rm -f "$marker"; sync
-            # No TX aggregation: a lost frame of ours made the link stand still for up to 300 ms
-            # about once a second. A screen sends little but ACKs, so it gains nothing from it.
-            sysctl -w hw.bwn.ampdutx=0 >/dev/null 2>&1
             ifconfig bwn_pci0 up >/dev/null 2>&1
             log "wifi: bwn_pci0 radio up"
         fi

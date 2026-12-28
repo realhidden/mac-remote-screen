@@ -16,7 +16,7 @@ PHY type at attach.
 
 | Chip | PCI ID | 802.11 core rev | PHY | Radio | Status |
 |---|---|---|---|---|---|
-| BCM43224 | 14e4:4353 | 16-19, 23 | N | 2056 | works (legacy TX rates, software CCMP) |
+| BCM43224 | 14e4:4353 | 16-19, 23 | N | 2056 | works (HT20 with A-MPDU, software CCMP) |
 | BCM43225 | 14e4:4357 | 16-19, 23 | N | 2056 | same family, untested |
 | BCM4331 | 14e4:4331 | 29 | HT | 2059 | joins WPA2 on 2.4 GHz (legacy TX rates, software CCMP) |
 | BCM4360 | 14e4:43a0 | 42 | AC | 2069 | primary target; see the note below |
@@ -32,14 +32,17 @@ firmware and no sysctls, and registers empty power handlers so it cannot veto
 system suspend. A kernel with bwn therefore runs safely on machines with
 other Broadcom chips.
 
-On cores before rev 40 (BCM43224, BCM4331) the TX header is the legacy fw598
-one: HT is negotiated and received, but frames go out at legacy rates and
-CCMP runs in net80211 (`hw.bwn.hwcrypto` stays 0). These cores also stay at
-20 MHz and decline RX A-MPDU sessions, because their microcode sends no
-block ack. Measured on a BCM43224:
-- 2.4 GHz: WPA2, DHCP, about 20 Mbit/s down, no loss on 1400-byte pings.
-- 5 GHz HT20 (channel 149): MCS 12-15, about 27 Mbit/s down and 15-22
-  Mbit/s up, no loss on 1400-byte pings.
+Cores before rev 40 (BCM43224, BCM4331) use the legacy fw598 TX header, stay
+at 20 MHz and run CCMP in net80211 (`hw.bwn.hwcrypto` stays 0). The N-PHY
+cores (rev 17, 20, 22, 23) aggregate both ways, with TX A-MPDUs built by the
+driver; the others receive HT but decline block ack sessions and send at
+legacy rates. Measured on a BCM43224 (TCP, 4-11 s runs):
+
+| | without A-MPDU | with |
+|---|---|---|
+| 5 GHz HT20, down | 32 Mbit/s | 60-94 Mbit/s |
+| 5 GHz HT20, up | 4-9 Mbit/s | 18-39 Mbit/s |
+| 2.4 GHz HT20, down | 14-16 Mbit/s | 29-34 Mbit/s |
 
 ## Features
 

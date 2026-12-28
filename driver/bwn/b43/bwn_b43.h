@@ -184,6 +184,13 @@ void	bwn_b43_tx_progress(struct bwn_b43 *, u_int *, unsigned long *);
  * `early` counts the calls that returned before dispatching anything
  * (device not started, reason 0xffffffff, or nothing set in reason & mask).
  */
+/*
+ * The N-PHY cores whose A-MPDUs the host builds (brcmsmac's AMPDU_AGG_HOST,
+ * tried on the BCM43224, rev 23); from rev 40 the MAC does.
+ */
+#define BWN_HOST_AMPDU(rev)	((rev) == 17 || (rev) == 20 || (rev) == 22 || \
+				 (rev) == 23)
+
 struct bwn_irq_stats {
 	unsigned long entries;
 	unsigned long early;

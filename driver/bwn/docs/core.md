@@ -190,15 +190,22 @@ bwn_tx_post)
   the BCM43224 never had a free RX descriptor: RX underflowed for good and,
   with nothing acking it, the interrupt stormed until the heartbeat
   panicked.
-- With b43's index (the next slot to consume), an idle 13-bit engine reads
-  index == current descriptor and runs ACTIVE: the whole ring is free. Under
-  a burst it can fill a full lap and stop on a descriptor underflow with its
-  pointer back on the consumer slot, which looks like an empty ring. On an
-  underflow with no slots pending and a frame in the consumer slot,
-  `bwn_dma_rx` takes the ring as full and drains the lap. Before this fix,
-  the RX on the BCM43224 died for good, with an endless underflow interrupt
-  storm. `hw.bwn.intrstats` shows the RX status, index, consumer slot and
-  the count of these laps.
+- RX index: one slot short of the consumer on every core. b43 writes the
+  consumer slot to the 13-bit engines. After a full lap the engine stops with
+  its descriptor on exactly that slot, so draining the ring and writing the
+  same index again shows it no free descriptor: RX dead for good and an
+  endless underflow interrupt storm (dma0 reason 0x2000, RX status IDLEWAIT
+  with descriptor == index). Seen on the BCM43224 with RX A-MPDU, a lap a
+  second at 40 Mbit/s; stepping the index back by one from userland revived
+  it, as b43's `b43_dma_handle_rx_overflow()` does. Only until the first
+  `bwn_dma_rx_post()` can a lap still be full; `bwn_dma_rx` drains it.
+  `hw.bwn.intrstats` shows the RX status, index and consumer slot.
+- RX interrupts: with A-MPDUs one per 8 frames or half a millisecond
+  (intrcvlazy, 0x100: frames << 24 | clocks) instead of one per frame.
+- The interrupt storm guard counts only handler entries that bring no frame.
+  Counting all, 100 in a tick of 10 ms, it tripped on an A-MPDU download and
+  masked the chip until the next watchdog pass: 52-77 Mbit/s with 250 ms
+  gaps, against 93.
 - Rev 40+: ring base before enable. wl's `_dma_rxinit()`/`_dma_txinit()` run
   `_dma_ddtable_init()` (addrlow/addrhigh) and only then set the enable bit.
   The rev 40+ engines prefetch descriptors as soon as they are enabled, so

@@ -53,7 +53,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleName</key><string>MacRemoteScreen</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>${MRS_VERSION:-0.4.0}</string>
+    <key>CFBundleShortVersionString</key><string>${MRS_VERSION:-0.4.1}</string>
     <key>CFBundleVersion</key><string>4</string>
     <key>MRSBuildDate</key><string>$BUILT</string>
     <key>MRSCommit</key><string>$COMMIT</string>

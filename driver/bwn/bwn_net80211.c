@@ -434,10 +434,35 @@ bwn_sysctl_htknob(SYSCTLFN_ARGS)
 			sc->sc_ic.ic_caps &= ~IEEE80211_C_AES_CCM;
 	}
 	/* off: plain frames from now on; on: the next TID-0 frame asks */
-	if (p == &sc->sc_ampdutx)
+	if (p == &sc->sc_ampdutx) {
 		bwn_txba_stop(sc, BWN_TXBA_IDLE, true);
+		/* the N-PHY: HT rates pay off with aggregation only */
+		if (sc->sc_hostagg) {
+			sc->sc_txmcs = val ? BWN_TXMCS_ADAPT2 : -1;
+			bwn_rate_reset(sc);
+		}
+	}
 	splx(s);
 	return 0;
+}
+
+static int
+bwn_sysctl_ampdustats(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	struct bwn_pci_softc *sc = node.sysctl_data;
+	static const char *const st[] = { "idle", "requested", "on",
+	    "refused" };
+	char buf[320];
+	size_t n;
+
+	n = snprintf(buf, sizeof(buf), "session %s seq %u, BARs %lu; ",
+	    st[sc->sc_txba.state & 3], sc->sc_txba.seq, sc->sc_txba.bars);
+	if (sc->sc_b43 != NULL && n < sizeof(buf))
+		bwn_b43_ampdu_stats(sc->sc_b43, buf + n, sizeof(buf) - n);
+	node.sysctl_data = buf;
+	node.sysctl_size = strlen(buf) + 1;
+	return sysctl_lookup(SYSCTLFN_CALL(&node));
 }
 
 void
@@ -455,6 +480,10 @@ bwn_sysctl_attach(struct bwn_pci_softc *sc)
 	sysctl_createv(&sc->sc_sysctllog, 0, &rnode, NULL, CTLFLAG_READONLY,
 	    CTLTYPE_STRING, "rxstats", SYSCTL_DESCR("receive counters"),
 	    bwn_sysctl_rxstats, 0, (void *)sc, 0, CTL_CREATE, CTL_EOL);
+	sysctl_createv(&sc->sc_sysctllog, 0, &rnode, NULL, CTLFLAG_READONLY,
+	    CTLTYPE_STRING, "ampdustats",
+	    SYSCTL_DESCR("TX A-MPDU session and counters"),
+	    bwn_sysctl_ampdustats, 0, (void *)sc, 0, CTL_CREATE, CTL_EOL);
 	sysctl_createv(&sc->sc_sysctllog, 0, &rnode, NULL, CTLFLAG_READONLY,
 	    CTLTYPE_STRING, "radio", SYSCTL_DESCR("the microcode's counters"),
 	    bwn_sysctl_radio, 0, (void *)sc, 0, CTL_CREATE, CTL_EOL);

@@ -408,25 +408,6 @@ bwn_sysctl_pwrdbg(SYSCTLFN_ARGS)
 }
 
 static int
-bwn_sysctl_ampdustats(SYSCTLFN_ARGS)
-{
-	struct sysctlnode node = *rnode;
-	struct bwn_pci_softc *sc = node.sysctl_data;
-	static const char *const st[] = { "idle", "requested", "on",
-	    "refused" };
-	char buf[320];
-	size_t n;
-
-	n = snprintf(buf, sizeof(buf), "session %s seq %u, BARs %lu; ",
-	    st[sc->sc_txba.state & 3], sc->sc_txba.seq, sc->sc_txba.bars);
-	if (sc->sc_b43 != NULL && n < sizeof(buf))
-		bwn_b43_ampdu_stats(sc->sc_b43, buf + n, sizeof(buf) - n);
-	node.sysctl_data = buf;
-	node.sysctl_size = strlen(buf) + 1;
-	return sysctl_lookup(SYSCTLFN_CALL(&node));
-}
-
-static int
 bwn_sysctl_htstats(SYSCTLFN_ARGS)
 {
 	struct sysctlnode node = *rnode;
@@ -713,10 +694,6 @@ bwn_sysctl_attach_debug(struct bwn_pci_softc *sc,
 	    SYSCTL_DESCR("HT RX frames by bandwidth and MCS; unicast data "
 	    "received with the Retry bit"),
 	    bwn_sysctl_rxmcs, 0, (void *)sc, 0, CTL_CREATE, CTL_EOL);
-	sysctl_createv(&sc->sc_sysctllog, 0, &rnode, NULL, CTLFLAG_READONLY,
-	    CTLTYPE_STRING, "ampdustats",
-	    SYSCTL_DESCR("TX A-MPDU session and counters"),
-	    bwn_sysctl_ampdustats, 0, (void *)sc, 0, CTL_CREATE, CTL_EOL);
 	sysctl_createv(&sc->sc_sysctllog, 0, &rnode, NULL, CTLFLAG_READWRITE,
 	    CTLTYPE_INT, "aggmclclr",
 	    SYSCTL_DESCR("MacTxControlLow bits cleared on aggregated frames"),

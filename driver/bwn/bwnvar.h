@@ -224,6 +224,7 @@ struct bwn_pci_softc {
 	} sc_txba;
 	bool		sc_ht_assoc;	/* the AP took our HT capability */
 	bool		sc_d11ac;	/* rev 40+: d11ac TX header and ucode */
+	bool		sc_hostagg;	/* BWN_HOST_AMPDU(): the host builds A-MPDUs */
 	uint8_t		sc_ap_mcs[2];	/* the AP's RX MCS bitmap, MCS 0-15 */
 	struct bwn_rxba	sc_rxba[8];
 	struct callout	sc_rxba_ch;

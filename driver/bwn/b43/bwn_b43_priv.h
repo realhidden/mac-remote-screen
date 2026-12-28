@@ -12,7 +12,7 @@
  * fixed slot per descriptor; frames are copied out into mbufs, since a
  * frame (up to 38 + 2352 bytes) does not fit a cluster.
  */
-#define BWN_RX_SLOTS		128	/* room for a 64 KB A-MPDU (~44 MPDUs) and then some */
+#define BWN_RX_SLOTS		256	/* room for a few 64 KB A-MPDUs (~44 MPDUs each) */
 #define BWN_RX_SLOTSIZE		4096
 struct bwn_rxring {
 	bus_dma_tag_t		dmat;
@@ -28,7 +28,7 @@ struct bwn_rxring {
 /* One TX ring on DMA engine 1 (AC_BE); header + frame copied per slot. */
 #define BWN_TX_SLOTS		64
 #define BWN_TX_SLOTSIZE		4096
-/* handler entries in one clock tick that count as an interrupt storm */
+/* handler entries without a frame in one clock tick: an interrupt storm */
 #define BWN_INTR_STORM		100
 struct bwn_txring {
 	bus_dma_tag_t		dmat;
@@ -57,6 +57,11 @@ struct bwn_txring {
 	uint16_t		len[BWN_TX_SLOTS];
 	uint8_t			agg[BWN_TX_SLOTS];
 	uint16_t		aseq[BWN_TX_SLOTS];
+	/* host A-MPDUs (BWN_HOST_AMPDU): the rate in the slot's header; on the
+	 * first slot of an aggregate its MPDUs; aggregates in flight */
+	uint8_t			hrate[BWN_TX_SLOTS];
+	uint8_t			nagg[BWN_TX_SLOTS];
+	int			nfly;
 };
 
 /*

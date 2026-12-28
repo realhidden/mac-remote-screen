@@ -50,7 +50,7 @@ Settings > **Other Macs** also lets Intel Macs on a cable start from the app, wi
 
 | Mac | WiFi | State |
 |---|---|---|
-| MacBook Air 2012 | BCM43224 | works |
+| MacBook Air 2012 | BCM43224 | works, 802.11n: 70 to 90 Mbit/s on 5 GHz |
 | MacBook Air 2013 to 2017 | BCM4360 | works with an earlier driver; the one in this repository is a rewrite that has not run on the chip yet |
 | MacBook Pro 2012 | BCM4331 | works, 2.4 GHz at 802.11g speed |
 | MacBook 2006, 2010 | Atheros, Broadcom | starts and shows a screen |

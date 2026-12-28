@@ -691,6 +691,8 @@ int bwn_dma_tx_init(struct bwn_b43 *b)
 	    BUS_DMASYNC_PREWRITE);
 	t->head = t->tail = t->used = 0;
 	t->hw_head = t->posted = 0;
+	t->nfly = 0;
+	memset(t->nagg, 0, sizeof(t->nagg));
 
 	value = B43_DMA64_TXENABLE;
 	if (!dev->dma.parity)
@@ -856,7 +858,11 @@ static u_int bwn_txs_traced;
 int bwn_agg_mcl_clr = 0x0800;
 int bwn_agg_mcl_set = 0;
 int bwn_agg_mpdumax = 32;
-int bwn_agg_retries = 2;
+int bwn_agg_retries = 5;
+/* host A-MPDUs: MPDUs per aggregate, and how many bytes of one the FIFO
+ * holds before it goes on the air */
+int bwn_hagg_mpdus = 16;
+int bwn_hagg_preload = 0;
 #ifdef BWN_DEBUG
 int bwn_agg_trace = 24;
 #else
@@ -961,6 +967,10 @@ bwn_tx_queue(struct bwn_b43 *b, struct mbuf *m, int rate, bool noack,
 		cookie = ((BWN_TX_ENGINE + 1) << 12) | slot;
 		bwn_generate_txhdr(dev, (struct b43_txhdr *)sb, sb + hdrlen,
 		    len, rate, noack, cookie);
+		t->hrate[slot] = rate;
+		t->nagg[slot] = 0;
+		if (agg)
+			b->agg.queued++;
 		if (bwn_txs_traced < (u_int)bwn_txs_trace_limit) {
 			const struct b43_txhdr *th = (const void *)sb;
 
@@ -1107,6 +1117,117 @@ bwn_txd_count(struct bwn_b43 *b, u_int len, bool acked)
 		b->txd_fail[k]++;
 }
 
+/*
+ * Host A-MPDUs (BWN_HOST_AMPDU): turn the `n` queued slots from `first` into
+ * one, as brcmsmac's brcms_c_ampdu_add_frame() and _finalize(): the first,
+ * middle and last marks, and in the first one's PLCP the A-MPDU flag, its
+ * whole length and the L-SIG length for that. `ndelim` empty delimiters keep
+ * short MPDUs as far apart as the AP asks (none after the last).
+ */
+static u_int
+bwn_agg_ndelim(const struct bwn_b43 *b, u8 rate, u_int plen)
+{
+	/* density code 1 is 1/4 us, each further one doubles; rate x 500 kb/s */
+	u_int min = b->agg.density == 0 ? 0 :
+	    (((u_int)bwn_ht_txrate(rate & 0x0f, false) << b->agg.density) +
+	    127) / 128;
+	u_int have = roundup(plen, 4) + 4;
+
+	return min > have ? howmany(min - have, 4) : 0;
+}
+
+static void
+bwn_tx_agg_build(struct bwn_b43 *b, int first, int n)
+{
+	struct bwn_txring *t = &b->tx;
+	const size_t hl = b43_txhdr_size(&b->dev);
+	u_int total = 0, bytes = 0;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		int slot = (first + i) % BWN_TX_SLOTS;
+		struct b43_txhdr *h = (void *)(t->buf + slot * BWN_TX_SLOTSIZE);
+		u_int plen = t->len[slot] - hl + BWN_FCS_LEN;
+
+		bytes += t->len[slot];
+		u32 mc = le32_to_cpu(h->mac_ctl) &
+		    ~(B43_TXH_MAC_AMPDU | B43_TXH_MAC_STMSDU);
+
+		if (i < n - 1) {
+			u_int nd = bwn_agg_ndelim(b, t->hrate[slot], plen);
+
+			h->rts_plcp_fb.raw[5] = nd;
+			total += roundup(plen, 4) + (nd + 1) * 4;
+			mc |= i == 0 ? B43_TXH_MAC_AMPDU_FIRST |
+			    B43_TXH_MAC_STMSDU : B43_TXH_MAC_AMPDU_INTER;
+		} else {
+			total += plen + 4;
+			mc |= B43_TXH_MAC_AMPDU_LAST;
+		}
+		h->mac_ctl = cpu_to_le32(mc);
+	}
+	{
+		struct b43_txhdr *h = (void *)(t->buf + first * BWN_TX_SLOTSIZE);
+		u8 *p = h->format_598.plcp.raw;
+
+		p[1] = total & 0xff;
+		p[2] = total >> 8;
+		p[3] |= 0x08;				/* aggregation */
+		h->mimo_modelen = h->mimo_ratelen_fb = cpu_to_le16(
+		    bwn_ht_lsig_len(t->hrate[first] & 0x0f, total));
+		h->format_598.preload_size = cpu_to_le16(
+		    MIN(bytes, (u_int)bwn_hagg_preload));
+	}
+	for (i = 0; i < n; i++)
+		bus_dmamap_sync(t->dmat, t->bufmap,
+		    ((first + i) % BWN_TX_SLOTS) * BWN_TX_SLOTSIZE, hl,
+		    BUS_DMASYNC_PREWRITE);
+}
+
+/*
+ * What of the queue goes to the engine now: single frames at once; frames of
+ * the block ack session in aggregates of equal rate, up to 16 MPDUs and 4 ms
+ * of air. Two aggregates in flight at most, the second only once it is worth
+ * it, so that frames gather while the first is on the air.
+ */
+static void
+bwn_tx_kick_host(struct bwn_b43 *b)
+{
+	struct bwn_txring *t = &b->tx;
+	const size_t hl = b43_txhdr_size(&b->dev);
+
+	while (t->posted < t->used) {
+		int slot = t->hw_head, n = 1;
+		u8 rate = t->hrate[slot];
+
+		if (t->agg[slot]) {
+			if (rate & BWN_RATE_HT) {
+				u_int max = bwn_ht_txrate(rate & 0x0f, false) *
+				    250, sum = t->len[slot] - hl + 8;
+
+				for (; n < bwn_hagg_mpdus &&
+				    t->posted + n < t->used; n++) {
+					int s = (slot + n) % BWN_TX_SLOTS;
+
+					sum += roundup(t->len[s] - hl + 8, 4);
+					if (!t->agg[s] || t->hrate[s] != rate ||
+					    sum > max)
+						break;
+				}
+			}
+			if (t->nfly >= 2 ||
+			    (t->nfly == 1 && n < bwn_hagg_mpdus / 2))
+				break;
+			if (n > 1)
+				bwn_tx_agg_build(b, slot, n);
+			t->nagg[slot] = n;
+			t->nfly++;
+		}
+		t->hw_head = (slot + n) % BWN_TX_SLOTS;
+		t->posted += n;
+	}
+}
+
 /* Hand one filled slot to the engine (descriptor + doorbell); b->lock held. */
 /*
  * Give queued slots to the engine, never VHT and other frames in flight
@@ -1122,7 +1243,9 @@ bwn_tx_kick(struct bwn_b43 *b)
 	struct bwn_txring *t = &b->tx;
 	int start = t->hw_head;
 
-	while (t->posted < t->used) {
+	if (BWN_HOST_AMPDU(b->dev.dev->core_rev))
+		bwn_tx_kick_host(b);
+	else while (t->posted < t->used) {
 		int slot = t->hw_head;
 
 		if (t->posted > 0 && t->vht[slot] != t->hw_vht)
@@ -1164,7 +1287,9 @@ bwn_tx_post(struct bwn_b43 *b, int slot)
 	t->head = (slot + 1) % BWN_TX_SLOTS;
 	t->used++;
 	b->tx_queued++;
-	bwn_tx_kick(b);
+	/* host A-MPDUs: at the end of bwn_tx_status(), all of them together */
+	if (!BWN_HOST_AMPDU(dev->dev->core_rev))
+		bwn_tx_kick(b);
 }
 
 /*
@@ -1202,7 +1327,8 @@ bwn_tx_requeue(struct bwn_b43 *b, int old, int rate)
 {
 	struct b43_wldev *dev = &b->dev;
 	struct bwn_txring *t = &b->tx;
-	const size_t fo = 4 + BWN_ACTXH_LEN;
+	const bool host = BWN_HOST_AMPDU(dev->dev->core_rev);
+	const size_t fo = host ? b43_txhdr_size(dev) : 4 + BWN_ACTXH_LEN;
 	uint8_t *dst, *h;
 	int slot = t->head, frate, keyslot;
 	u16 frameid = (slot << bwn_txfid_seq_shift()) | BWN_TX_ENGINE;
@@ -1216,7 +1342,15 @@ bwn_tx_requeue(struct bwn_b43 *b, int old, int rate)
 	h = dst + 4;
 	frate = rate == BWN_TXRC_NONE ? -1 :
 	    bwn_tx_retry_rate(rate, t->agg[old]);
-	if (frate >= 0 && frate != rate) {
+	if (host) {
+		if (frate < 0)
+			frate = t->hrate[old];
+		bwn_generate_txhdr(dev, (struct b43_txhdr *)dst, dst + fo,
+		    t->len[old] - fo, frate, false,
+		    ((BWN_TX_ENGINE + 1) << 12) | slot);
+		t->hrate[slot] = frate;
+		t->nagg[slot] = 0;
+	} else if (frate >= 0 && frate != rate) {
 		keyslot = h[0x64] == 5 << 4 ? h[0x65] : -1;
 		bwn_generate_txhdr_ac(dev, h, dst + fo, t->len[old] - fo,
 		    frate, false, frameid, b->tx_prot, keyslot);
@@ -1232,6 +1366,89 @@ bwn_tx_requeue(struct bwn_b43 *b, int old, int rate)
 	t->vht[slot] = BWN_RATE_IS_VHT(frate);
 	bwn_tx_post(b, slot);
 	return true;
+}
+
+/* One MPDU of a finished aggregate, at the ring's tail. */
+static void
+bwn_tx_agg_retire(struct bwn_b43 *b, bool acked)
+{
+	struct bwn_txring *t = &b->tx;
+	int slot = t->tail, rate = t->rc_rate[slot];
+
+	t->rc_rate[slot] = BWN_TXRC_NONE;
+	t->tail = (slot + 1) % BWN_TX_SLOTS;
+	t->used--;
+	t->posted--;
+	b->agg.mpdu++;
+	bwn_txd_count(b, t->len[slot], acked);
+	if (acked) {
+		b->agg.acked++;
+		b->tx_acked++;
+	} else if (t->agg[slot] && t->agg[slot] <= bwn_agg_retries &&
+	    bwn_tx_requeue(b, slot, rate)) {
+		b->agg.retried++;
+		return;		/* its outcome comes with the retransmit */
+	} else {
+		b->tx_failed++;
+		if (t->agg[slot]) {
+			b->agg.dropped++;
+			bwn_txout_add(b, BWN_TXOUT_DROP, false, 0, 0,
+			    t->aseq[slot]);
+		}
+	}
+	/* the transmissions it took: retransmits are tries too */
+	bwn_txout_add(b, BWN_TXOUT_DONE, acked, MAX(t->agg[slot], 1), rate, 0);
+}
+
+/*
+ * The status of a host A-MPDU (brcms_c_ampdu_dotxstatus()): with a block ack
+ * the first package has bits 0-3 of the bitmap and the first sequence number,
+ * and a second one follows with the rest. One MPDU alone went out as a plain
+ * frame and has a plain frame's status.
+ */
+static void
+bwn_tx_status_host(struct bwn_b43 *b, u16 st, u32 v1)
+{
+	struct b43_wldev *dev = &b->dev;
+	struct bwn_txring *t = &b->tx;
+	int n = t->nagg[t->tail], i;
+	uint64_t bits = 0;
+	u16 start = (v1 & 0xffff) >> 4;
+	bool ba = false;
+
+	if (n > 1 && (st & 0x0002)) {
+		u32 s1 = 0;
+
+		for (i = 0; i < 20; i++) {
+			s1 = b43_read32(dev, B43_MMIO_XMITSTAT_0);
+			if (s1 & 0x00000001)
+				break;
+			DELAY(1);
+		}
+		if (s1 & 0x00000001) {
+			bits = (uint64_t)b43_read32(dev,
+			    B43_MMIO_XMITSTAT_1) << 32 | (s1 & 0xffffff00) |
+			    (s1 & 0x1e) << 3 | (st & 0xf000) >> 12;
+			ba = true;
+		} else
+			b->agg.badcnt++;
+	}
+	b->agg.st++;
+	b->agg.hist[n >= 16 ? 4 : n >= 8 ? 3 : n >= 4 ? 2 : n >= 2 ? 1 : 0]++;
+	if (b->agg.traced < (u_long)bwn_agg_trace) {
+		b->agg.traced++;
+		b43info(dev->wl, "hagg %02x st %04x n %d start %u seq %u ba %016llx "
+		    "tail %d used %d\n", t->hrate[t->tail], st, n, start, t->aseq[t->tail],
+		    (unsigned long long)bits, t->tail, t->used);
+	}
+	t->nagg[t->tail] = 0;
+	t->nfly--;
+	for (i = 0; i < n && t->posted > 0; i++) {
+		u16 d = (t->aseq[t->tail] - start) & 0xfff;
+
+		bwn_tx_agg_retire(b, n == 1 ? (st & 0x0002) != 0 :
+		    ba && d < 64 && (bits >> d & 1));
+	}
 }
 
 /*
@@ -1267,35 +1484,8 @@ bwn_tx_status_agg(struct bwn_b43 *b, u16 st, u32 s2, u32 s6, u32 s7,
 		    "cookie %04x tail %d used %d\n", st, s2, ncons, s6, s7,
 		    cookie, t->tail, t->used);
 	}
-	for (i = 0; i < cnt && t->posted > 0; i++) {
-		int slot = t->tail, rate = t->rc_rate[slot];
-		bool acked = i < 64 && (bits >> i & 1);
-
-		t->rc_rate[slot] = BWN_TXRC_NONE;
-		t->tail = (slot + 1) % BWN_TX_SLOTS;
-		t->used--;
-		t->posted--;
-		b->agg.mpdu++;
-		bwn_txd_count(b, t->len[slot], acked);
-		if (acked) {
-			b->agg.acked++;
-			b->tx_acked++;
-		} else if (t->agg[slot] && t->agg[slot] <= bwn_agg_retries &&
-		    bwn_tx_requeue(b, slot, rate)) {
-			b->agg.retried++;
-			continue;	/* its outcome comes with the retransmit */
-		} else {
-			b->tx_failed++;
-			if (t->agg[slot]) {
-				b->agg.dropped++;
-				bwn_txout_add(b, BWN_TXOUT_DROP, false, 0, 0,
-				    t->aseq[slot]);
-			}
-		}
-		/* the transmissions it took: retransmits are tries too */
-		bwn_txout_add(b, BWN_TXOUT_DONE, acked, MAX(t->agg[slot], 1),
-		    rate, 0);
-	}
+	for (i = 0; i < cnt && t->posted > 0; i++)
+		bwn_tx_agg_retire(b, i < 64 && (bits >> i & 1));
 }
 
 void bwn_b43_ampdu_set(struct bwn_b43 *b, bool on, int win, int density)
@@ -1393,6 +1583,11 @@ void bwn_tx_status(struct bwn_b43 *b)
 				bwn_txs_traced++;
 				b43info(dev->wl, "txs %08x %08x\n", v0, v1);
 			}
+			if (t->posted > 0 && t->nagg[t->tail] > 0 &&
+			    (t->nagg[t->tail] > 1 || !(tmp & 0x0040))) {
+				bwn_tx_status_host(b, tmp, v1);
+				continue;
+			}
 			if (tmp & 0x0040)	/* intermediate */
 				continue;
 			acked = !!(tmp & 0x0002);
@@ -1429,6 +1624,10 @@ void bwn_tx_status(struct bwn_b43 *b)
 			t->tail = (slot + 1) % BWN_TX_SLOTS;
 			t->used--;
 			t->posted--;
+			if (t->nagg[slot] > 0) {	/* its status was lost */
+				t->nagg[slot] = 0;
+				t->nfly--;
+			}
 			if (slot == rslot)
 				break;
 		}

@@ -588,7 +588,11 @@ bwn_pci_attach(device_t parent, device_t self, void *aux)
 	sc->sc_ampdu = 1;
 	sc->sc_txmcs = BWN_TXMCS_ADAPT;
 	sc->sc_txop = 3008;	/* frame bursting: 802.11's AC_VI TXOP limit */
-	sc->sc_ampdutx = 1;
+	/*
+	 * Off: on the BCM4360 it stopped the link for up to 300 ms about once
+	 * a second. That was with 2 retries; not tried yet with 5.
+	 */
+	sc->sc_ampdutx = 0;
 	sc->sc_txba.fresh = true;	/* the AP may remember a session */
 	sc->sc_vhttx = 1;
 	sc->sc_vhtmax = 7;	/* MCS 8-9 fail on the 4360 board */
@@ -1540,11 +1544,13 @@ bwn_b43_bringup(struct bwn_pci_softc *sc)
 		 */
 		sc->sc_bw = 20;
 		/*
-		 * Legacy TX rates by default: HT TX works (MCS 0-15 acked, no
-		 * loss) but without TX aggregation uploads were no faster, 13-15
-		 * against 15-22 Mb/s at OFDM 54. hw.bwn.txmcs 16/17 opts in.
+		 * A-MPDUs both ways where the host builds them. HT TX rates
+		 * pay off with them only: single frames were no faster than
+		 * at OFDM 54, so the other cores stay at legacy TX rates.
 		 */
-		sc->sc_txmcs = -1;
+		sc->sc_hostagg = BWN_HOST_AMPDU(d11->rev);
+		sc->sc_ampdu = sc->sc_ampdutx = sc->sc_hostagg;
+		sc->sc_txmcs = sc->sc_hostagg ? BWN_TXMCS_ADAPT2 : -1;
 	}
 	sc->sc_b43 = bwn_b43_attach(&cfg);
 	if (sc->sc_b43 == NULL) {

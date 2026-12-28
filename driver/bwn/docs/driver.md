@@ -338,13 +338,15 @@ bwn_bcn_htop, bwn_bw_center, bwn_bw_apply)
 
 - This net80211 drops action frames, so ADDBA requests would go
   unanswered. The driver answers: accept when `hw.bwn.ampdu` is on, the
-  station is associated as HT and the core is rev 40+, otherwise decline
-  with status 37. The rev 40+ microcode sends the block acks; the fw598
-  microcode of the older cores does not. Accepted there, the AP retried
-  every aggregate and dropped the station every few seconds. The symptoms
-  were 77% of received frames carrying Retry, MCS 0, 1400-byte pings lost
-  and TCP dead. On the BCM43224 (5 GHz HT, channel 149), declining gives
-  MCS 12-15 and about 28/22 Mbit/s down/up.
+  station is associated as HT and the core is rev 40+ or an N-PHY one
+  (`BWN_HOST_AMPDU()`), otherwise decline with status 37. The microcode sends
+  the block acks. On the older cores it takes them from a template whose
+  sender address the driver writes (template RAM 0x48, brcmsmac's
+  `brcms_c_ampdu_macaddr_upd()`; b43 has no A-MPDU and never does). Without
+  it the AP takes no block ack for ours: 77% of received frames carried
+  Retry, MCS 0, TCP dead, which looked like microcode that sends none.
+  Measured on the BCM43224 (5 GHz HT20, channel 48), download over ssh:
+  27 Mbit/s declined, 42 accepted.
 - Subframes of an A-MPDU arrive out of order whenever one is retried;
   net80211 would drop the late one as a duplicate (and CCMP as a replay),
   which TCP sees as loss. QoS data frames on a TID with a session go through
@@ -401,6 +403,19 @@ bwn_ampdu_drop, bwn_ba_action)
   streams (`bwn_tx_retry_rate()`, wl's rate fallback). Copied at its first
   rate, the same MPDUs failed every retry on a far AP and ended as drops, each
   a TCP loss. Rate control hears the outcome under the first rate.
+- N-PHY cores (`BWN_HOST_AMPDU()`: rev 17, 20, 22, 23) have no aggregation in
+  the MAC. `bwn_tx_kick_host()` collects queued frames of one rate (up to 16
+  MPDUs and 4 ms, two aggregates in flight) and `bwn_tx_agg_build()` marks
+  them first, middle, last and puts the whole length in the first PLCP, as
+  brcmsmac's `brcms_c_ampdu_finalize()`. The TX status comes in two packages
+  with the block ack bitmap (`bwn_tx_status_host()`).
+- Those cores need brcmsmac's TX FIFO sizes (`bwn_txfifo_fixup()`). The
+  initvals leave the best effort FIFO at 14 blocks of 256 bytes, two frames:
+  longer aggregates underran on the air (macstat txfunfl, SHM 0xee, counted up
+  only with aggregation) and about one MPDU of each arrived; 1 Mbit/s up.
+  With 192 blocks: no underruns, 8 MPDUs per aggregate.
+- 5 retransmits, as brcmsmac. With 2, some MPDUs were given up; TCP then
+  waited, up to its 1 s minimum timeout: 17 Mbit/s up against 24-30.
 - When the TX status gives up an aggregated MPDU, `bwn_ampdu_drop()` sends a
   compressed Block Ack Request with start = seq + 1, so the AP releases the
   frames behind it instead of waiting out its timeout. It runs at IPL_NET from
@@ -658,7 +673,7 @@ exist only in a `BWN_DEBUG` kernel; the default applies either way.
 | `hw.bwn.wme`, `hw.bwn.ht`, `hw.bwn.ampdu` | 1, 2, 1 | RX A-MPDU raises download on channel 40/48 from 17.5 to 21.5 Mbit/s. Two RX streams raise VHT80 download from ~195 to 228-249 Mbit/s; this needs the per-TID replay counters (see "Hardware CCMP"). |
 | `hw.bwn.txmcs` (D) | 16 | Adaptive HT ladder, MCS 0-7. |
 | `hw.bwn.txop` (D) | 3008 us | Frame bursting up to 802.11's AC_VI TXOP limit. |
-| `hw.bwn.ampdutx` | 1 | TX A-MPDU on TID 0: upload on channel 36 MCS 7 from 29 to 44 Mbit/s (~16 MPDUs per aggregate). `sc_txba.fresh` starts true because the AP may remember a session. |
+| `hw.bwn.ampdutx` | 0 (N-PHY: 1) | Off on the BCM4360: about once a second the loaded link stood still for up to 300 ms. TX A-MPDU on TID 0: upload on channel 36 MCS 7 from 29 to 44 Mbit/s (~16 MPDUs per aggregate). `sc_txba.fresh` starts true because the AP may remember a session. |
 | `hw.bwn.bw` | 80 | VHT80 RX raises download on channel 36 from ~25 to ~100 Mbit/s. Against a 40 MHz AP, HT40 raises upload from 44 to 77-80 Mbit/s. |
 | `hw.bwn.vhttx`, `hw.bwn.vhtmax` (D) | 1, 7 | VHT TX up to MCS 7: 89 Mbit/s up against 82.6 Mbit/s for HT40 inside the 80 MHz channel (both at TX index 76). On the BCM4360 board VHT MCS 8 and 9 lose every frame. |
 | `hw.bwn.vhtnss` (D) | 2 | Two-stream VHT TX above one-stream MCS 7: 64 MB uploads from 160-165 to 218-239 Mbit/s, the ladder settling at two-stream MCS 7. |

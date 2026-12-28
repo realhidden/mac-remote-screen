@@ -344,11 +344,9 @@ void bwn_dma_rx(struct bwn_b43 *b, bool uflow)
 		return;
 	n = (current_slot - r->cur + BWN_RX_SLOTS) % BWN_RX_SLOTS;
 	/*
-	 * With b43's index (the consumer slot) a 13-bit engine may fill the
-	 * whole ring: stopped on an underflow with its pointer back on
-	 * r->cur, the ring is full, not empty. Read as empty, no descriptor
-	 * is ever handed back and the underflow interrupt never clears (bulk
-	 * RX on the BCM43224: RX dead, an interrupt storm).
+	 * Until the first bwn_dma_rx_post() a 13-bit engine may fill the whole
+	 * ring: stopped on an underflow with its pointer back on r->cur, the
+	 * ring is full, not empty.
 	 */
 	if (n == 0 && uflow && dev->dev->core_rev < 40) {
 		bus_dmamap_sync(r->dmat, r->bufmap, r->cur * BWN_RX_SLOTSIZE,
@@ -390,19 +388,19 @@ void bwn_dma_rx(struct bwn_b43 *b, bool uflow)
 }
 
 /*
- * Hand the engine every RX descriptor it may fill. The 13-bit engines take
- * the next slot to consume (b43). The rev 40+ engines stop where the index
- * equals their current descriptor, so like wl/brcmsmac (rxout, one short of
- * the consumer) the index is the slot before r->cur.
+ * Hand the engine every RX descriptor it may fill. It stops where the index
+ * equals its current descriptor, so like wl/brcmsmac (rxout, one short of
+ * the consumer) the index is the slot before r->cur. b43 writes r->cur to
+ * the 13-bit engines: after a full lap that is where the engine stopped, so
+ * it saw no free descriptor and RX was dead for good, with an underflow
+ * interrupt storm (BCM43224 with RX A-MPDU, once a second).
  */
 void bwn_dma_rx_post(struct bwn_b43 *b)
 {
 	struct b43_wldev *dev = &b->dev;
 	struct bwn_rxring *r = &b->rx;
-	u_int slot = r->cur;
+	u_int slot = (r->cur + BWN_RX_SLOTS - 1) % BWN_RX_SLOTS;
 
-	if (dev->dev->core_rev >= 40)
-		slot = (slot + BWN_RX_SLOTS - 1) % BWN_RX_SLOTS;
 	bwn_rx_write(b, B43_DMA64_RXINDEX,
 	    bwn_dma_index(dev, r->descmap->dm_segs[0].ds_addr, slot));
 }
@@ -416,7 +414,7 @@ static int bwn_b43_intr1(struct bwn_b43 *);
 int bwn_b43_intr(struct bwn_b43 *b)
 {
 	struct b43_wldev *dev = &b->dev;
-	int r = 0, r1, n;
+	int r = 0, r1, n, rx0, tx0;
 	bool kick;
 	uint64_t t0 = cpu_counter();
 
@@ -425,8 +423,10 @@ int bwn_b43_intr(struct bwn_b43 *b)
 	 * Storm guard. On a level-triggered INTx line a reason
 	 * the acks below do not clear re-enters the handler at once, forever,
 	 * until the heartbeat panics. Past BWN_INTR_STORM entries in one tick
-	 * the chip's interrupts are masked; bwn_b43_intr_watch() reports the
-	 * reasons and unmasks them again.
+	 * without a frame received or sent the chip's interrupts are masked;
+	 * bwn_b43_intr_watch() reports the reasons and unmasks them again.
+	 * Entries with frames are only traffic: A-MPDUs bring over 10 a
+	 * millisecond.
 	 */
 	if (b->storm_off) {
 		bwn_spin_exit(b->lock);
@@ -452,6 +452,8 @@ int bwn_b43_intr(struct bwn_b43 *b)
 	 * produce a new message when the mask is restored, and then none ever
 	 * comes again. Go round again while anything unmasked is pending.
 	 */
+	rx0 = b->rx.cur;
+	tx0 = b->tx.tail;
 	for (n = 0; n < 4; n++) {
 		r1 = bwn_b43_intr1(b);
 		if (r1 == 0)
@@ -461,6 +463,8 @@ int bwn_b43_intr(struct bwn_b43 *b)
 		    dev->irq_mask) == 0)
 			break;
 	}
+	if (b->rx.cur != rx0 || b->tx.tail != tx0)
+		b->storm_n = 0;
 	kick = b->rxq != NULL || b->txout_head != b->txout_tail;
 	b->prof[BWN_PROF_INTR].cyc += cpu_counter() - t0;
 	b->prof[BWN_PROF_INTR].n++;

@@ -405,6 +405,16 @@ static void b43_write_mac_bssid_templates(struct b43_wldev *dev)
 		tmp |= (u32) (mac_bssid[i + 3]) << 24;
 		b43_ram_write(dev, 0x20 + i, tmp);
 	}
+	/*
+	 * bwn: our address as the sender in the block ack template (0x38, the
+	 * TA at 16), as brcmsmac's brcms_c_ampdu_macaddr_upd(). Without it the
+	 * AP takes no block ack of ours for its own and resends every A-MPDU.
+	 */
+	if (BWN_HOST_AMPDU(dev->dev->core_rev)) {
+		b43_ram_write(dev, 0x48, mac[0] | mac[1] << 8 | mac[2] << 16 |
+		    (u32)mac[3] << 24);
+		b43_ram_write(dev, 0x4c, mac[4] | mac[5] << 8);
+	}
 }
 
 static void b43_upload_card_macaddress(struct b43_wldev *dev)
@@ -1502,6 +1512,33 @@ static void b43_chip_exit(struct b43_wldev *dev)
 	/* firmware is released later */
 }
 
+/*
+ * brcmsmac's brcms_b_corerev_fifofixup() for core rev 17, 20, 22 and 23. The
+ * initvals leave the best effort TX FIFO at 14 blocks of 256 bytes, two full
+ * frames: an A-MPDU longer than that underruns on the air (M_UCODE_MACSTAT
+ * txfunfl) and the AP takes only its start.
+ */
+static void bwn_txfifo_fixup(struct b43_wldev *dev)
+{
+	static const u8 size[6] = { 20, 192, 192, 21, 17, 5 };
+	u16 start = 6, end, cmd;
+	int i;
+
+	for (i = 0; i < 6; i++, start = end + 1) {
+		end = start + size[i] - 1;
+		cmd = 0x8000 | (i << 8);		/* reset, FIFO */
+		b43_write16(dev, 0x540, cmd);
+		b43_write16(dev, 0x520, (start & 0xff) | ((end & 0xff) << 8));
+		b43_write16(dev, 0x52c, (start >> 8) | ((end >> 8) << 8));
+		b43_write16(dev, 0x540, cmd);
+	}
+	/* M_FIFOSIZE0-3: BE, VI, VO/BK, ATIM/BCMC */
+	b43_shm_write16(dev, B43_SHM_SHARED, 0x98, size[1]);
+	b43_shm_write16(dev, B43_SHM_SHARED, 0x9a, size[2]);
+	b43_shm_write16(dev, B43_SHM_SHARED, 0x9c, (size[3] << 8) | size[0]);
+	b43_shm_write16(dev, B43_SHM_SHARED, 0x9e, (size[5] << 8) | size[4]);
+}
+
 static int b43_chip_init(struct b43_wldev *dev)
 {
 	struct b43_phy *phy = &dev->phy;
@@ -1531,6 +1568,8 @@ static int b43_chip_init(struct b43_wldev *dev)
 	err = b43_upload_initvals_band(dev);
 	if (err)
 		goto err_gpio_clean;
+	if (BWN_HOST_AMPDU(dev->dev->core_rev))
+		bwn_txfifo_fixup(dev);
 
 	/* Turn the Analog on and initialize the PHY. */
 	phy->ops->switch_analog(dev, 1);
@@ -1552,7 +1591,12 @@ static int b43_chip_init(struct b43_wldev *dev)
 		value16 |= 0x0004;
 		b43_write16(dev, 0x005E, value16);
 	}
-	b43_write32(dev, 0x0100, 0x01000000);
+	/*
+	 * intrcvlazy: an RX interrupt per frame, or with A-MPDUs one per 8
+	 * frames, 40000 clocks (half a millisecond) after the first at most.
+	 */
+	b43_write32(dev, 0x0100, BWN_HOST_AMPDU(dev->dev->core_rev) ?
+	    8 << 24 | 40000 : 0x01000000);
 	if (dev->dev->core_rev < 5)
 		b43_write32(dev, 0x010C, 0x01000000);
 
@@ -2144,6 +2188,15 @@ static int b43_wireless_core_init(struct b43_wldev *dev)
 		b43_shm_write16(dev, B43_SHM_SHARED, 0x05d8, 0x0003);
 		b43_shm_write16(dev, B43_SHM_SHARED, 0x05da, 0x0003);
 		b43_shm_write16(dev, B43_SHM_SHARED, 0x05dc, 0x0003);
+	}
+
+	/*
+	 * bwn: room for 64 KB A-MPDUs, as brcmsmac's brcms_c_ampdu_shm_upd():
+	 * M_MIMO_MAXSYM (comes up 0x8000) and M_WATCHDOG_8TU (comes up 5).
+	 */
+	if (BWN_HOST_AMPDU(dev->dev->core_rev)) {
+		b43_shm_write16(dev, B43_SHM_SHARED, 0x00ba, 0xffff);
+		b43_shm_write16(dev, B43_SHM_SHARED, 0x003c, 10);
 	}
 
 	b43_set_retry_limits(dev, B43_DEFAULT_SHORT_RETRY_LIMIT,

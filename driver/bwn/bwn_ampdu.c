@@ -257,7 +257,7 @@ bwn_rxba_input(struct bwn_pci_softc *sc, struct mbuf *m, int rssi)
  * Block Ack action frames (category 3) from the AP. net80211 here drops
  * action frames, so an ADDBA request would go unanswered: answer it,
  * accepting when hw.bwn.ampdu is on and we are associated as HT, declining
- * (status 37) otherwise. The MAC's ucode (rev 40+) sends the block acks.
+ * (status 37) otherwise. The MAC's ucode sends the block acks.
  */
 void
 bwn_ba_action(struct bwn_pci_softc *sc, struct mbuf *m)
@@ -348,12 +348,12 @@ bwn_ba_action(struct bwn_pci_softc *sc, struct mbuf *m)
 	if (size == 0 || size > BWN_BA_WIN)
 		size = BWN_BA_WIN;
 	/*
-	 * Pre-rev-40 cores decline: their fw598 ucode sends no block ack, so
-	 * the AP retried every aggregate until it gave up on the station
-	 * (BCM43224 on 5 GHz HT: 77% of frames retries, reassociation every
-	 * few seconds; declined, MCS 12-15 and 28/22 Mbit/s down/up).
+	 * The HT-PHY (rev 29) declines: untried since the block ack template
+	 * has our address (b43_write_mac_bssid_templates()), without which the
+	 * AP retries every aggregate until it gives up on the station.
 	 */
-	accept = sc->sc_ampdu && sc->sc_ht_assoc && sc->sc_d11ac &&
+	accept = sc->sc_ampdu && sc->sc_ht_assoc &&
+	    (sc->sc_d11ac || sc->sc_hostagg) &&
 	    tid < __arraycount(sc->sc_rxba);
 	if (accept) {
 		struct bwn_rxba *ba = &sc->sc_rxba[tid];
@@ -534,7 +534,8 @@ bwn_txba_frame(struct bwn_pci_softc *sc, struct mbuf *m)
 	 * this early, so in a privacy BSS only protected frames aggregate or
 	 * start the session.
 	 */
-	if (!sc->sc_ampdutx || !BWN_HT_TX(sc) || !sc->sc_d11ac ||
+	if (!sc->sc_ampdutx || !BWN_HT_TX(sc) ||
+	    !(sc->sc_d11ac || sc->sc_hostagg) ||
 	    m->m_len < 26 ||
 	    ((sc->sc_ic.ic_flags & IEEE80211_F_PRIVACY) &&
 	    !(wh->i_fc[1] & IEEE80211_FC1_WEP)) ||
