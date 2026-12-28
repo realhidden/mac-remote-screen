@@ -111,6 +111,24 @@ bwn_attach_thread)
   it stops writing into memory the kernel owns; the b43 bring-up resets it
   again properly.
 
+## BCM43224 handed over with its core off
+
+(bwn_d11_running, bwn_pci_attach, bwn_b43_bringup)
+
+- The firmware can hand the chip over with the 802.11 core in reset and
+  unclocked (wrapper ioctl 0x0, reset 0x1). Seen on a MacBookAir5,1 at most
+  warm restarts and at some power-button starts; otherwise it comes running
+  (ioctl 0x2055, reset 0x0).
+- PHY_VER then read as garbage and the next config access never completed:
+  the machine froze during autoconf, and not even NMIs got through. So
+  `bwn_pci_attach()` asks the core's wrapper first and leaves d11 space alone
+  when the core is off; the PHY type comes from the chip ID, and the b43
+  bring-up resets and clocks the core as after S3.
+- Bus mastering is off then too (PCI command 0x0002): the radio hears frames
+  (`rxstart` counts) but RX stays at 0 and TX stalls. `bwn_b43_bringup()` turns
+  it on.
+- A verbose boot logs the wrapper's state.
+
 ## BCM4360 power-up
 
 (bwn_4360_powerup, bwn_pci_attach, bwn_resume_thread)

@@ -96,6 +96,7 @@ static int	bwn_sprom_read1(struct bwn_pci_softc *);
 static void	bwn_intr_watchdog(void *);
 static void	bwn_chip_reset(struct bwn_pci_softc *);
 static int	bwn_bus_reset(struct bwn_pci_softc *);
+static const struct bwn_core *bwn_find_core(struct bwn_pci_softc *, uint16_t);
 static void	bwn_msi_save(struct bwn_pci_softc *);
 static void	bwn_msi_restore(struct bwn_pci_softc *);
 
@@ -494,6 +495,31 @@ bwn_4331_quiesce(struct bwn_pci_softc *sc)
 }
 
 /*
+ * Is the 802.11 core running? Asked through its wrapper, which answers in any
+ * state. After a warm restart the firmware can hand the BCM43224 over with
+ * the core in reset (seen on a MacBookAir5,1); a d11 read then returns
+ * garbage and the next config access never completes: the machine freezes,
+ * NMIs included.
+ */
+static bool
+bwn_d11_running(struct bwn_pci_softc *sc)
+{
+	const struct bwn_core *d11 = bwn_find_core(sc, 0x812);
+	const uint32_t on = BCMA_IOCTL_CLK | BCMA_IOCTL_PHY_CLKEN;
+	uint32_t ioctl, reset;
+
+	if (d11 == NULL || d11->wrap == 0)
+		return false;
+	pci_conf_write(sc->sc_pc, sc->sc_tag, BWN_PCI_BAR0_WIN, d11->wrap);
+	ioctl = bus_space_read_4(sc->sc_memt, sc->sc_memh, BCMA_IOCTL);
+	reset = bus_space_read_4(sc->sc_memt, sc->sc_memh, BCMA_RESET_CTL);
+	pci_conf_write(sc->sc_pc, sc->sc_tag, BWN_PCI_BAR0_WIN, BWN_CC_BASE);
+	aprint_verbose_dev(sc->sc_dev, "802.11 core: ioctl 0x%x reset 0x%x\n",
+	    ioctl, reset);
+	return reset == 0 && (ioctl & on) == on;
+}
+
+/*
  * Load one firmware blob via firmware(9). Returns 0 and a malloc'd buffer
  * (header included) on success. "name" has no extension: firmload(9) uses
  * the image name verbatim and every blob is "*.fw", so ".fw" is appended
@@ -646,7 +672,13 @@ bwn_pci_attach(device_t parent, device_t self, void *aux)
 			return;
 		}
 	}
-	if (bwn_identify_phy(sc, sc->sc_d11_base) != hw->phytype) {
+	/*
+	 * The PHY type is a cross-check only. With the core off, go by the chip
+	 * ID; the b43 bring-up resets and clocks the core before it reads it.
+	 */
+	if (hw->phytype == B43_PHYTYPE_N && !bwn_d11_running(sc)) {
+		sc->sc_phy_type = hw->phytype;
+	} else if (bwn_identify_phy(sc, sc->sc_d11_base) != hw->phytype) {
 		bwn_attach_inert(sc, "unexpected PHY type");
 		return;
 	}
@@ -1476,6 +1508,7 @@ bwn_b43_bringup(struct bwn_pci_softc *sc)
 	struct bwn_b43_cfg cfg;
 	const struct bwn_core *cc, *d11, *pcie;
 	char desc[160];
+	pcireg_t csr;
 	int error;
 
 	if (sc->sc_b43 != NULL)
@@ -1552,6 +1585,13 @@ bwn_b43_bringup(struct bwn_pci_softc *sc)
 		sc->sc_ampdu = sc->sc_ampdutx = sc->sc_hostagg;
 		sc->sc_txmcs = sc->sc_hostagg ? BWN_TXMCS_ADAPT2 : -1;
 	}
+	/*
+	 * The firmware leaves bus mastering off after a warm restart. Without
+	 * it the radio runs but no frame gets to or from memory.
+	 */
+	csr = pci_conf_read(sc->sc_pc, sc->sc_tag, PCI_COMMAND_STATUS_REG);
+	pci_conf_write(sc->sc_pc, sc->sc_tag, PCI_COMMAND_STATUS_REG,
+	    (csr & 0xffff) | PCI_COMMAND_MASTER_ENABLE);
 	sc->sc_b43 = bwn_b43_attach(&cfg);
 	if (sc->sc_b43 == NULL) {
 		BWN_TRACE(sc, "b43: attach failed\n");
