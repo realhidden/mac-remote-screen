@@ -914,7 +914,7 @@ impl Standby {
             return;
         }
         let title = match &s.iface {
-            Some(i) => format!("WIFI  {i}{}", if s.scanning { "  scanning..." } else { "" }),
+            Some(i) => format!("WIFI  {i}{}{}", if s.no_wpa() { " (too old for WPA)" } else { "" }, if s.scanning { "  scanning..." } else { "" }),
             None => "WIFI".to_string(),
         };
         let (tx, mut ty) = Self::panel(cv, x, y, w, h, u, &title);
@@ -940,12 +940,6 @@ impl Standby {
         if let Some(m) = self.message.as_ref().or(s.refused.as_ref()).or(s.error.as_ref()) {
             cv.text(tx, ty, &clip(m, cols), u, WARN);
             ty += lh;
-        }
-        if s.no_wpa() && !matches!(s.state, LinkState::Connected { .. }) {
-            for t in ["AirPort card from before WPA:", "open networks only.", "Use a network cable."] {
-                cv.text(tx, ty, &clip(t, cols), u, DIM);
-                ty += lh;
-            }
         }
         ty += units(4, u);
 
