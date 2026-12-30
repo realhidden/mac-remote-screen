@@ -3,8 +3,8 @@
 //!
 //! Only on a clone (the extra screen standing in for the machine's own display, like keyboard and
 //! pointer): the handshake offers `audio=` / `mic=` and `enable` is called with what was offered.
-//! Wire format is raw `s16le`, 48 kHz (`mrs_common::audio`); stereo to the speakers, mono from the
-//! microphone. The kernel's audio layer converts to whatever the codec really does.
+//! Wire format is `s16le`, 48 kHz (`mrs_common::audio`); stereo to the speakers, raw or `adpcm` as the
+//! Mac sees fit, mono from the microphone. The kernel's audio layer converts to whatever the codec really does.
 //!
 //! Playback never blocks the network reader: `play` appends to a bounded queue (oldest dropped
 //! when full, so a stalled device cannot add seconds of latency) and a thread drains it.
@@ -32,7 +32,8 @@ static PLAYED: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static CAPTURED: AtomicU64 = AtomicU64::new(0);
 
-static PLAY_Q: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
+/// Sound to be played, a record each.
+static PLAY_Q: Mutex<VecDeque<Vec<i16>>> = Mutex::new(VecDeque::new());
 static PLAY_CV: Condvar = Condvar::new();
 static MIC_Q: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
 
@@ -77,19 +78,27 @@ pub fn mic_on() -> bool {
     MIC_ON.load(Ordering::Relaxed)
 }
 
-/// Queue sound from the Mac for the speakers.
-pub fn play(pcm: &[u8]) {
-    if !speaker_on() || pcm.is_empty() {
+/// The payload of `FLAG_SOUND`: muted, the sound need not be sent.
+pub fn wanted() -> u8 {
+    mrs_common::SOUND_ADPCM | if crate::volume::share() > 0.0 { mrs_common::SOUND_ON } else { 0 }
+}
+
+/// Queue sound from the Mac for the speakers: an audio record's flags and payload.
+pub fn play(flags: u8, data: &[u8]) {
+    if !speaker_on() || data.is_empty() {
         return;
     }
+    let pcm = if flags & mrs_common::audio::FLAG_ADPCM != 0 {
+        mrs_common::adpcm::decode(data)
+    } else {
+        data.chunks_exact(4).flat_map(|f| [i16::from_le_bytes([f[0], f[1]]), i16::from_le_bytes([f[2], f[3]])]).collect()
+    };
     let cap = bytes_per_sec(SPEAKER_CHANNELS) * PLAY_MAX_MS / 1000;
     if let Ok(mut q) = PLAY_Q.lock() {
-        q.extend(pcm);
-        if q.len() > cap {
-            // Drop whole frames (4 bytes) so the channels stay aligned.
-            let excess = (q.len() - cap) & !3;
-            q.drain(..excess);
-            DROPPED.fetch_add(excess as u64, Ordering::Relaxed);
+        q.push_back(pcm);
+        while q.iter().map(|r| r.len() * 2).sum::<usize>() > cap {
+            let old = q.pop_front().map_or(0, |r| r.len() * 2);
+            DROPPED.fetch_add(old as u64, Ordering::Relaxed);
         }
         PLAY_CV.notify_one();
     }
@@ -115,9 +124,8 @@ pub fn stats() -> (u64, u64, u64) {
 
 fn play_thread() {
     let mut sink: Option<Box<dyn Write + Send>> = None;
-    let mut buf = Vec::with_capacity(8192);
     loop {
-        {
+        let mut pcm = {
             let mut q = PLAY_Q.lock().unwrap();
             while q.is_empty() || !speaker_on() {
                 if !speaker_on() {
@@ -125,10 +133,8 @@ fn play_thread() {
                 }
                 q = PLAY_CV.wait_timeout(q, Duration::from_millis(500)).unwrap().0;
             }
-            buf.clear();
-            let n = q.len().min(4096) & !3;
-            buf.extend(q.drain(..n));
-        }
+            q.pop_front().unwrap_or_default()
+        };
         if sink.is_none() {
             sink = open_sink();
             if sink.is_none() {
@@ -136,12 +142,14 @@ fn play_thread() {
                 continue;
             }
         }
-        crate::volume::apply(&mut buf);
+        crate::volume::apply(&mut pcm);
+        // SAFETY: two bytes a sample, and any byte is valid. In the order of this CPU, as `setup` says.
+        let bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr() as *const u8, pcm.len() * 2) };
         if let Some(s) = sink.as_mut() {
-            if s.write_all(&buf).is_err() {
+            if s.write_all(bytes).is_err() {
                 sink = None;
             } else {
-                PLAYED.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                PLAYED.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -316,6 +324,8 @@ mod bsd {
     const AUMODE_PLAY: u32 = 1;
     const AUMODE_RECORD: u32 = 2;
     const ENC_SLINEAR_LE: u32 = 6;
+    /// The speakers': of this CPU. (7 is the big-endian one.)
+    const ENC_SLINEAR_NE: u32 = if cfg!(target_endian = "big") { 7 } else { ENC_SLINEAR_LE };
     #[allow(non_camel_case_types)]
     type libc_ulong = std::os::raw::c_ulong;
 
@@ -330,7 +340,7 @@ mod bsd {
             sample_rate: RATE,
             channels: channels as u32,
             precision: 16,
-            encoding: ENC_SLINEAR_LE,
+            encoding: if play { ENC_SLINEAR_NE } else { ENC_SLINEAR_LE },
             pause: 0, // running (an all-0xff field would mean "leave as it is")
             ..info.play
         };
@@ -484,20 +494,21 @@ mod tests {
     static LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn playback_queue_is_bounded_and_frame_aligned() {
+    fn playback_queue_is_bounded() {
         let _g = LOCK.lock().unwrap();
         enable(true, false);
-        // A second of sound in one go: only PLAY_MAX_MS of it may be kept.
+        // A second of sound at once: only PLAY_MAX_MS of it may be kept, the end.
         let second = vec![1u8; bytes_per_sec(SPEAKER_CHANNELS)];
         {
             PLAY_Q.lock().unwrap().clear();
         }
         // Block the drain thread from racing the assertion by filling faster than it can write:
         // push, then look at the queue length straight away.
-        play(&second);
-        let len = PLAY_Q.lock().unwrap().len();
+        second.chunks(mrs_common::audio::MAX_PAYLOAD).for_each(|r| play(0, r));
+        let len: usize = PLAY_Q.lock().unwrap().iter().map(|r| r.len() * 2).sum();
         assert!(len <= bytes_per_sec(SPEAKER_CHANNELS) * PLAY_MAX_MS / 1000);
-        assert_eq!(len % 4, 0);
+        play(0, &second); // no record is that long
+        assert!(PLAY_Q.lock().unwrap().is_empty());
         enable(false, false);
     }
 
@@ -530,7 +541,7 @@ mod tests {
     fn nothing_is_taken_or_played_when_disabled() {
         let _g = LOCK.lock().unwrap();
         enable(false, false);
-        play(&[0u8; 400]);
+        play(0, &[0u8; 400]);
         assert!(PLAY_Q.lock().unwrap().is_empty());
         assert!(take_mic().is_empty());
     }

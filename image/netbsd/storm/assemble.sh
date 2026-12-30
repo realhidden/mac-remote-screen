@@ -483,6 +483,11 @@ CHRP
 # the Mac's own disk and point Open Firmware at them.
 USBROOT=/kernel/netbsd-usbroot
 HFS_MB=4; [ -f "$USBROOT" ] && HFS_MB=16
+if [ "$MRS_RELEASE" = 1 ] && [ -f "$USBROOT" ]; then
+    # An iMac G3, which does not start from USB at all, gets both from the Mac app (macppc/mrsnet.fth).
+    cp "$DEST/usr/mdec/ofwboot.xcf" "$OUT/ofwboot.xcf"
+    gzip -9 -n -c "$USBROOT" >"$OUT/netbsd-g3.gz"
+fi
 truncate -s ${HFS_MB}m "$W/boot.hfs"
 hformat -f -l bootstrap "$W/boot.hfs" >/dev/null
 hmount "$W/boot.hfs" >/dev/null

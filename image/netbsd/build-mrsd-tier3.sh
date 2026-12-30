@@ -7,8 +7,7 @@
 #   TARGET=powerpc-unknown-netbsd  -> out/mrsd-macppc
 #
 # No edge264 here (it is x86-64 and arm64 only): the H.264 decoder is openh264, which has plain C++
-# paths for every architecture. PowerPC gets libavcodec (ffmpeg-ppc.sh) and client/native as well,
-# used at run time where the CPU has AltiVec; a G3 stays with openh264.
+# paths for every architecture. PowerPC gets libavcodec (ffmpeg-ppc.sh) and client/native as well.
 set -euo pipefail
 TARGET=${TARGET:?set TARGET}
 SRC=/src; WORK=/work; OUT=/out; SYSROOT=/sysroot
@@ -68,11 +67,20 @@ if [ "$TARGET" = powerpc-unknown-netbsd ]; then
     note "libavcodec and client/native"
     bash image/netbsd/ffmpeg-ppc.sh > /tmp/ffmpeg.log 2>&1 || { tail -30 /tmp/ffmpeg.log; exit 1; }
     FF=/ffmpeg/ffmpeg-7.1.1; N=/tmp/native; mkdir -p $N
-    for f in av nv vmx; do
+    for f in av nv rage vmx g3 g3dsp; do
         clang --target=$TARGET --sysroot=$SYSROOT -O2 -Wall -Wno-unused-parameter $([ $f = av ] && echo "-mcpu=7450 -I$FF -Wno-everything") \
-            $([ $f = vmx ] && echo "-maltivec -mcpu=7450") -c client/native/$f.c -o $N/$f.o
+            $([ $f = vmx ] && echo "-maltivec -mcpu=7450") $([[ $f = g3* ]] && echo "-mcpu=750") -c client/native/$f.c -o $N/$f.o
     done
-    /nbtools/powerpc--netbsd-ar rcs $N/libmrsppc.a $N/av.o $N/nv.o $N/vmx.o
+    # The G3's own libavcodec, in one object that shows nothing but its four functions.
+    AV="open close decode unref"
+    clang --target=$TARGET --sysroot=$SYSROOT -O2 -mcpu=750 -I$FF-g3 -Wno-everything -DMRS_G3 -Dmrs_has_altivec=g3_claim \
+        $(for a in $AV; do echo "-Dmrs_av_$a=g3_av_$a"; done) -c client/native/av.c -o $N/av-g3.o
+    $LD -r -o $N/g3av.o $N/av-g3.o --start-group $FF-g3/libavcodec/libavcodec.a $FF-g3/libavutil/libavutil.a --end-group
+    /nbtools/powerpc--netbsd-objcopy $(for a in $AV; do echo "--keep-global-symbol=g3_av_$a"; done) $N/g3av.o
+    if /nbtools/powerpc--netbsd-objdump -d $N/g3av.o $N/g3.o $N/g3dsp.o | grep -E '\b(lvx|stvx|vperm|vxor|vspltis[bhw]|lvsl|vaddu[bhw]m)\b' | head -3 | grep .; then
+        echo "AltiVec in the G3's decoder" >&2; exit 1
+    fi
+    /nbtools/powerpc--netbsd-ar rcs $N/libmrsppc.a $N/av.o $N/nv.o $N/rage.o $N/vmx.o $N/g3.o $N/g3dsp.o $N/g3av.o
     export MRS_PPC_LIBS="$N/libmrsppc.a $FF/libavcodec/libavcodec.a $FF/libavutil/libavutil.a"
 fi
 

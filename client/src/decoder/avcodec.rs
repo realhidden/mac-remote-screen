@@ -1,4 +1,4 @@
-//! libavcodec backend for PowerPC Macs with AltiVec (client/native/av.c). Hands out the decoded
+//! libavcodec backend for PowerPC Macs (client/native/av.c), in two builds: with AltiVec and for the G3. Hands out the decoded
 //! picture itself where the display takes it (`OVERLAY`), else converts like the other backends.
 
 use super::{beam, yuv, DecodeError, Decoder, Picture, RgbFrame, OVERLAY};
@@ -31,8 +31,12 @@ extern "C" {
     fn mrs_has_altivec() -> i32;
     fn mrs_av_open() -> *mut c_void;
     fn mrs_av_close(d: *mut c_void);
-    fn mrs_av_decode(d: *mut c_void, nal: *const u8, len: i32, out: *mut PicC, mb: *mut u8, cap: i32, beam: *const BeamC) -> i32;
+    fn mrs_av_decode(d: *mut c_void, nal: *const u8, len: i32, room: i32, out: *mut PicC, mb: *mut u8, cap: i32, beam: *const BeamC) -> i32;
     fn mrs_av_unref(frame: *mut c_void);
+    fn g3_av_open() -> *mut c_void;
+    fn g3_av_close(d: *mut c_void);
+    fn g3_av_decode(d: *mut c_void, nal: *const u8, len: i32, room: i32, out: *mut PicC, mb: *mut u8, cap: i32, beam: *const BeamC) -> i32;
+    fn g3_av_unref(frame: *mut c_void);
     fn mrs_vmx_copy(dst: *mut u8, src: *const u8, n: i32);
     fn mrs_vmx_equal(a: *const u8, b: *const u8, n: i32) -> i32;
 }
@@ -80,7 +84,7 @@ unsafe impl Send for AvDecoder {}
 impl AvDecoder {
     pub fn new(width: usize, height: usize) -> Option<Self> {
         // SAFETY: plain constructor; null when it fails.
-        let dec = unsafe { mrs_av_open() };
+        let dec = unsafe { if altivec() { mrs_av_open() } else { g3_av_open() } };
         (!dec.is_null()).then(|| AvDecoder {
             dec, size: (width, height), convert: yuv::Converter::new(),
             changed: vec![0; MBS], written: Vec::new(), changed_at: Vec::new(), stream: 0, seq: 0,
@@ -95,7 +99,13 @@ impl Drop for AvDecoder {
 }
 
 impl Decoder for AvDecoder {
-    fn decode(&mut self, nal: &[u8], _keyframe: bool) -> Result<Option<RgbFrame>, DecodeError> {
+    fn decode(&mut self, nal: &[u8], keyframe: bool) -> Result<Option<RgbFrame>, DecodeError> {
+        self.decode_in(nal, 0..nal.len(), keyframe)
+    }
+
+    fn decode_in(&mut self, buf: &[u8], nal: std::ops::Range<usize>, _keyframe: bool) -> Result<Option<RgbFrame>, DecodeError> {
+        let room = (buf.len() - nal.end).min(super::ROOM) as i32;
+        let nal = &buf[nal];
         if self.dec.is_null() {
             return Err(DecodeError::Unsupported("libavcodec closed"));
         }
@@ -113,10 +123,11 @@ impl Decoder for AvDecoder {
             dst: direct.map_or(std::ptr::null_mut(), |(dst, _)| dst), at: self.changed_at.as_ptr(), seq: self.seq + 1,
             written: self.written.as_mut_ptr(), have: direct.map_or(0, |(_, have)| have), n: mbs as i32,
         };
-        // SAFETY: `nal`, `changed` and what `to` points at are valid for the lengths given, and `dst` is
+        // SAFETY: `nal` with `room` bytes after it, `changed` and what `to` points at are valid for the lengths given, and `dst` is
         // the decoder's until `end`; `p` is filled when it returns 1 or 2.
         let r = unsafe {
-            mrs_av_decode(self.dec, nal.as_ptr(), nal.len() as i32, &mut p, self.changed.as_mut_ptr(), MBS as i32, &to)
+            let decode = if altivec() { mrs_av_decode } else { g3_av_decode };
+            decode(self.dec, nal.as_ptr(), nal.len() as i32, room, &mut p, self.changed.as_mut_ptr(), MBS as i32, &to)
         };
         let ns = t0.elapsed().as_nanos() as u64;
         let end = |id| if direct.is_some() { beam::end(id) };
@@ -155,7 +166,7 @@ impl Decoder for AvDecoder {
         let pic = Picture {
             y: p.y, cb: p.cb, cr: p.cr, stride_y: p.sy as usize, stride_c: p.sc as usize, w, h,
             stream: self.stream, seq: self.seq, changed_at: self.changed_at.clone(),
-            owner: p.frame, free: |f| unsafe { mrs_av_unref(f) },
+            owner: p.frame, free: if altivec() { |f| unsafe { mrs_av_unref(f) } } else { |f| unsafe { g3_av_unref(f) } },
         };
         if OVERLAY.load(Ordering::Relaxed) && Picture::fits_overlay(w, h) {
             let mut f = RgbFrame::new(Vec::new(), w, h);
@@ -183,7 +194,7 @@ impl Decoder for AvDecoder {
     fn close(&mut self) {
         if !self.dec.is_null() {
             // SAFETY: opened by `new`, closed once.
-            unsafe { mrs_av_close(self.dec) };
+            unsafe { if altivec() { mrs_av_close(self.dec) } else { g3_av_close(self.dec) } };
             self.dec = std::ptr::null_mut();
         }
     }

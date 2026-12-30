@@ -26,11 +26,19 @@ pub use edge264::Edge264Decoder;
 pub use raw_bgra::RawBgraDecoder;
 pub use test_pattern::TestPatternDecoder;
 
+/// `MRS_ROOM` in client/native/ppc.h.
+pub const ROOM: usize = 256 * 1024;
+
 /// Decode a stream of H.264 Annex-B NAL units into RGB888 frames.
 pub trait Decoder: Send {
     /// Feed encoded NAL units. `keyframe` marks an IDR. Returns an RGB8888 frame
     /// (`width*height*4` bytes) if a complete picture is available, else `Ok(None)`.
     fn decode(&mut self, nal: &[u8], keyframe: bool) -> Result<Option<RgbFrame>, DecodeError>;
+    /// The same with what lies behind them in memory, for a decoder that reads a little past the end:
+    /// with `ROOM` bytes there it need not make a copy.
+    fn decode_in(&mut self, buf: &[u8], nal: std::ops::Range<usize>, keyframe: bool) -> Result<Option<RgbFrame>, DecodeError> {
+        self.decode(&buf[nal], keyframe)
+    }
     fn size(&self) -> (usize, usize);
     fn close(&mut self);
 }
@@ -49,6 +57,8 @@ pub struct RgbFrame {
 
 /// The display takes `Picture`s: its hardware converts and scales them.
 pub static OVERLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Only of this size (width << 16 | height), where it cannot scale them. 0: any.
+pub static OVERLAY_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A decoded 4:2:0 picture still in the decoder's memory.
 #[allow(dead_code)] // built by the libavcodec backend only
@@ -73,10 +83,11 @@ unsafe impl Send for Picture {}
 unsafe impl Sync for Picture {}
 
 impl Picture {
-    /// Whether it fits one of the three overlay buffers (client/native/nv.c).
+    /// Whether the display takes one of this size: the overlay buffers of client/native/nv.c, or `OVERLAY_SIZE`.
     #[allow(dead_code)]
     pub fn fits_overlay(w: usize, h: usize) -> bool {
-        w <= 1920 && w.div_ceil(16) * h.div_ceil(16) * 512 <= 0x3a0000
+        let only = OVERLAY_SIZE.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        w <= 1920 && w.div_ceil(16) * h.div_ceil(16) * 512 <= 0x3a0000 && (only == 0 || only == (w << 16 | h))
     }
 }
 

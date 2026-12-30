@@ -3,10 +3,21 @@
 //! Pixels are `[B, G, R, A]`, which is what `display::fb` and the frame pool use. Text is
 //! ChicagoFLF (Robin Casady's public-domain revival of the classic Mac font, client/fonts),
 //! rasterised by fontdue at the panel's own resolution with anti-aliasing; `scale` sets the size so that capitals are `7 * scale`
-//! pixels tall, the height the old 5x7 bitmap font had, so layouts did not have to change.
+//! pixels tall, the height the old 5x7 bitmap font had, so layouts did not have to change. But at scale 1 (panels
+//! less than 768 rows tall) they are 9: that is the size the font was drawn for, and any smaller it smears.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Capital height at `scale`.
+fn cap(scale: usize) -> f32 {
+    if scale <= 1 { 9.0 } else { 7.0 * scale as f32 }
+}
+
+/// `n` layout units at `scale`: a unit is a seventh of the capitals.
+pub fn units(n: i32, scale: usize) -> i32 {
+    if scale <= 1 { (n * 9 + 3) / 7 } else { n * scale as i32 }
+}
 
 pub type Color = [u8; 4];
 
@@ -96,7 +107,7 @@ impl Canvas {
 
     /// Width in pixels of `s` at `scale`.
     pub fn text_width(s: &str, scale: usize) -> usize {
-        Self::width_sized(s, 7.0 * scale.max(1) as f32)
+        Self::width_sized(s, cap(scale))
     }
 
     /// Width in pixels of `s` with capitals `cap` pixels tall.
@@ -113,7 +124,7 @@ impl Canvas {
 
     /// Draw `s` with the top of its capitals at `y`, starting at `x`.
     pub fn text(&mut self, x: i32, y: i32, s: &str, scale: usize, c: Color) {
-        self.text_sized(x, y, s, 7.0 * scale.max(1) as f32, 0.0, c);
+        self.text_sized(x, y, s, cap(scale), 0.0, c);
     }
 
     /// `text` with capitals `cap` pixels tall, leaning right by `slant` pixels per pixel of height.

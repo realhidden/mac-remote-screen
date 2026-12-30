@@ -51,6 +51,7 @@ let package = Package(
         .target(name: "StickWriter", dependencies: ["CStick"], path: "Sources/StickWriter"),
         // Starts them over the network instead.
         .target(name: "NetBoot", path: "Sources/NetBoot"),
+        .testTarget(name: "BrightnessTests", dependencies: ["MRSServerPayload"], path: "Tests/BrightnessTests"),
         .testTarget(name: "NetBootTests", dependencies: ["NetBoot"], path: "Tests/NetBootTests"),
         .testTarget(name: "StickWriterTests", dependencies: ["StickWriter"], path: "Tests/StickWriterTests"),
         // Owns one virtual display per process; the app runs one per screen

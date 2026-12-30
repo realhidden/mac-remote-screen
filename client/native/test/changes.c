@@ -37,7 +37,7 @@ int main(int argc, char **argv)
 		while (fread(h, 1, 16, f) == 16) {
 			int len = h[4] << 24 | h[5] << 16 | h[6] << 8 | h[7];
 
-			if (fread(buf, 1, len, f) != (size_t)len || mrs_av_decode(d, buf, len, &p, mb, sizeof(mb), &none) < 1)
+			if (fread(buf, 1, len, f) != (size_t)len || mrs_av_decode(d, buf, len, 0, &p, mb, sizeof(mb), &none) < 1)
 				continue;
 			for (int i = 0, w = (p.w + 15) / 16; last.ref && i < w * ((p.h + 15) / 16); i++) {
 				int c = differ(&p, &last, i % w, i / w);

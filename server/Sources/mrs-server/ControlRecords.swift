@@ -10,7 +10,7 @@ public enum ClientMessage {
     case clientFPS(Double)
     /// The client has decoded every frame up to this `ts_ms` (see FrameWindow.swift).
     case frameAck(UInt32)
-    /// A software brightness for the streamed picture, 0.0 ... 1.0 (see Brightness.swift).
+    /// A software brightness for the streamed picture, 0.0 ... 2.0 (see Brightness.swift).
     case brightness(Double)
     /// Keyboard / pointer input for the machine being mirrored (see InputInjector.swift).
     case input([InputEvent])
@@ -18,6 +18,8 @@ public enum ClientMessage {
     case mic([UInt8])
     /// The screen has a slow CPU: send what is easy to decode.
     case slow
+    /// Which sound the screen has a use for: `Wire.sound...` bits.
+    case sound(UInt8)
     /// A record type this build does not understand.
     case unhandled(flags: UInt8)
 
@@ -30,6 +32,7 @@ public enum ClientMessage {
         }
         if flags & Wire.flagUnchanged != 0 && payload.isEmpty { return .keepalive }
         if flags == Wire.flagSlow, payload.isEmpty { return .slow }
+        if flags == Wire.flagSound, payload.count == 1 { return .sound(payload[0]) }
         if flags & Wire.flagFrameAck != 0, payload.count == 8 { return .frameAck(UInt32(truncatingIfNeeded: u64())) }
         if flags & Wire.flagClientFPS != 0, payload.count == 8 { return .clientFPS(Double(u64()) / 1000.0) }
         if flags & Wire.flagBrightness != 0, payload.count == 8 { return .brightness(Double(u64()) / 1000.0) }

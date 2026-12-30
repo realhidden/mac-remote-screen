@@ -13,3 +13,10 @@ void mrs_x264_bitrate(mrs_x264 *_Nonnull e, int bitrate);
 int mrs_x264_encode(mrs_x264 *_Nonnull e, const uint8_t *_Nonnull y, int y_stride, const uint8_t *_Nonnull uv,
     int uv_stride, bool key, const uint8_t *_Nullable *_Nonnull out, bool *_Nonnull is_key);
 void mrs_x264_close(mrs_x264 *_Nonnull e);
+
+/*
+ * Two pictures without a visible difference: in no block more than `mean` / 16 on average, or `most` in one place.
+ * found_*: the largest, only set when true.
+ */
+bool mrs_same(const uint8_t *_Nonnull a, int a_stride, const uint8_t *_Nonnull b, int b_stride, int bytes, int rows,
+    int mean, int most, int *_Nonnull found_mean, int *_Nonnull found_most);

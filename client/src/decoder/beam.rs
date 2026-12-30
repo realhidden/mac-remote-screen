@@ -3,6 +3,7 @@
 //! there as it finishes it, and showing the picture is only a flip. Whatever did not get there this
 //! way is copied when it is shown.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -73,6 +74,9 @@ impl Beam {
     }
 }
 
+/// The card fetches finished pictures itself (rage.c): the decoder writes nothing.
+pub static FETCHED: AtomicBool = AtomicBool::new(false);
+
 static BEAM: Mutex<Option<Beam>> = Mutex::new(None);
 static CHANGED: Condvar = Condvar::new();
 
@@ -96,6 +100,9 @@ pub fn with<T>(f: impl FnOnce(&mut Beam) -> T) -> Option<T> {
 /// The decoder starts on a picture of `stream`: where to write it and the picture that is there.
 /// Gives the display a moment to show the one before; if it does not, that one is dropped.
 pub fn begin(stream: u64) -> Option<(*mut u8, u32)> {
+    if FETCHED.load(Ordering::Relaxed) {
+        return None;
+    }
     let waiting = |b: &mut Option<Beam>| b.as_ref().is_some_and(|b| b.waiting);
     let (mut g, _) = CHANGED.wait_timeout_while(lock(), Duration::from_millis(10), waiting).unwrap_or_else(|p| p.into_inner());
     let b = g.as_mut()?;

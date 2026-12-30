@@ -22,7 +22,13 @@ use super::metrics::Field;
 use crate::ui::canvas::{rgb, Canvas, Color};
 
 /// Which decoder this build is using.
-pub const BACKEND: &str = if cfg!(all(feature = "edge264", has_edge264)) { "edge264" } else { "openh264" };
+pub const BACKEND: &str = if cfg!(has_avcodec) {
+    "libavcodec"
+} else if cfg!(all(feature = "edge264", has_edge264)) {
+    "edge264"
+} else {
+    "openh264"
+};
 
 /// No new frame for this long is not a slow frame any more: a still picture, or a stall.
 const STILL_MS: u64 = 1500;

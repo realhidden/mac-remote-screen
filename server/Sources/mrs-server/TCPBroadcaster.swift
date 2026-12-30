@@ -211,7 +211,7 @@ final class TCPBroadcaster: NSObject {
             // record that was never parsed, which is exactly the confusion
             // this channel existed to end.
             switch message {
-            case .keepalive, .frameAck, .slow:
+            case .keepalive, .frameAck, .slow, .sound:
                 break  // expected traffic; no need to log every second
             case .clientFPS(let fps):
                 print("[tcp] client reports \(String(format: "%.1f", fps)) fps "

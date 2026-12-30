@@ -2,6 +2,8 @@ import Foundation
 
 /// Lets Macs with a network cable start without a stick: hold N, or pick the network volume behind
 /// the Option key. Answers only Macs that ask for it, and only on this Mac's own networks.
+/// An iMac G3 gets its loader and kernel here too, for a line typed into its Open Firmware; it
+/// cannot start from USB, but goes on from the stick.
 ///
 /// Ports 67 (BSDP) and 69 (TFTP, for the loader) are where the firmware looks; macOS lets any
 /// program have them. The loader gets the big files from 4969.
@@ -48,7 +50,7 @@ public final class NetBootServer: @unchecked Sendable {
         stop()
         do {
             try listen(ports.bsdp) { [unowned self] in bsdp($0, $1, $2) }
-            try listen(ports.tftp) { [unowned self] in tftp($1, $2) }
+            try listen(ports.tftp) { [unowned self] in tftp($0, $1, $2) }
             try listen(ports.blocks) { [unowned self] in block($0, $1, $2) }
         } catch {
             stop()
@@ -72,7 +74,7 @@ public final class NetBootServer: @unchecked Sendable {
     private func bsdp(_ fd: Int32, _ d: Data, _ from: Address) {
         guard let r = BSDP.parse(d) else { return }
         let who = Address(r.client, r.replyPort).text, model = r.vendorClass.split(separator: "/").last.map(String.init) ?? "a Mac"
-        guard r.isIntel else { return onEvent(.note(who, "\(model) looks for a system, but only Intel Macs can start from here")) }
+        guard r.isIntel else { return onEvent(.note(who, "\(model) looks for a system, but only Intel Macs find it this way. For an iMac G3, type the lines in Settings")) }
         guard let me = Address.local(for: r.client) else { return onEvent(.note(who, "\(model) looks for a system, but is on another network")) }
         guard let out = BSDP.reply(to: r, server: me, name: name, file: "netboot.efi") else {
             return onEvent(.note(who, "\(model) chose another server"))
@@ -81,32 +83,49 @@ public final class NetBootServer: @unchecked Sendable {
         Address(r.client, r.replyPort).send(out, fd)
     }
 
-    private func tftp(_ d: Data, _ from: Address) {
-        guard let me = Address.local(for: from.ip),
-              var t = TFTPTransfer(request: d, data: files.loader(server: me, client: from.ip)) else { return }
-        let onEvent = onEvent, size = t.data.count / 1024
-        loaded[from.ip] = Date()
-        onEvent(.note(from.text, "Gets the loader (\(size) KB)"))
+    private func tftp(_ fd: Int32, _ d: Data, _ from: Address) {
+        guard let me = Address.local(for: from.ip) else { return }
+        switch files.named(d, server: me, client: from.ip) {
+        case .typed(let name, let data):
+            guard let t = TFTPTransfer(plain: data, request: d) else { return }
+            send(t, name, to: from, then: name == NetBootFiles.script ? ". Type mrs-net there now" : "")
+        case .missing(let name):
+            onEvent(.note(from.text, "Asked for \(name), which is not here"))
+            from.send(Data([0, 5, 0, 1]) + Data("Not found".utf8) + [0], fd)
+        case .other:
+            guard let t = TFTPTransfer(request: d, data: files.loader(server: me, client: from.ip)) else { return }
+            loaded[from.ip] = Date()
+            send(t, "the loader", to: from)
+        }
+    }
+
+    private func send(_ transfer: TFTPTransfer, _ what: String, to from: Address, then: String = "") {
+        var t = transfer
+        let onEvent = onEvent
+        onEvent(.note(from.text, "Gets \(what) (\(t.data.count / 1024) KB)"))
         // A transfer has a port of its own, and waits for each block to be acknowledged.
         Thread.detachNewThread {
             guard let fd = try? Self.socket(0) else { return }
             defer { close(fd) }
             var wait = timeval(tv_sec: 1, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
-            var tries = 0
+            var tries = 0, told = 0.0
             while let p = t.packet, tries < 10 {
                 from.send(p, fd)
                 hearing: while true {
                     guard let (d, who) = Address.receive(fd) else { tries += 1; break }
                     guard who == from else { continue }
                     switch t.hear(d) {
-                    case .go: tries = 0; break hearing
+                    case .go:
+                        tries = 0
+                        if t.part >= told + 0.02 { told = t.part; onEvent(.progress(from.text, file: what, part: told)) }
+                        break hearing
                     case .ignore: continue       // a doubled acknowledgement must not double the rest
                     case .stop: return      // it only asked for the size, or gave up; it asks again
                     }
                 }
             }
-            onEvent(.note(from.text, t.packet == nil ? "Has the loader" : "Stopped answering during the loader"))
+            onEvent(.note(from.text, t.packet == nil ? "Has \(what)\(then)" : "Stopped answering during \(what)"))
         }
     }
 
@@ -205,7 +224,7 @@ public final class NetBootServer: @unchecked Sendable {
 public struct NetBootError: LocalizedError {
     let port: UInt16, taken: Bool
     public var errorDescription: String? {
-        taken ? "Another program on this Mac answers starting Macs already (port \(port)). Turn off Internet Sharing, and try again."
+        taken ? "Another program on this Mac answers starting Macs already (port \(port)). \(port == 69 ? "Quit the other TFTP server" : "Turn off Internet Sharing"), and try again."
             : "macOS did not allow it (port \(port))."
     }
 }
@@ -239,20 +258,44 @@ struct Address: Equatable {
         return (Data(b.prefix(got)), Address(withUnsafeBytes(of: a.sin_addr) { Array($0) }, UInt16(bigEndian: a.sin_port)))
     }
 
-    /// This Mac's address on the network that `ip` is on, or nil when it is on none of them.
+    /// This Mac's address on the network that `ip` is on, or nil when it is on none of them. With a
+    /// cable and WiFi in the same network, the one that its answers come from.
     static func local(for ip: [UInt8]) -> [UInt8]? {
+        let mine = networks().filter { $0.has(ip) }.map(\.address)
+        guard mine.count > 1, let used = source(towards: ip), mine.contains(used) else { return mine.first }
+        return used
+    }
+
+    struct Network {
+        let address: [UInt8], mask: [UInt8]
+        func has(_ ip: [UInt8]) -> Bool { (0..<4).allSatisfy { address[$0] & mask[$0] == ip[$0] & mask[$0] } }
+    }
+
+    static func networks() -> [Network] {
         var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0 else { return nil }
+        guard getifaddrs(&list) == 0 else { return [] }
         defer { freeifaddrs(list) }
         func bytes(_ p: UnsafeMutablePointer<sockaddr>) -> [UInt8] {
             p.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin_addr) { Array($0) } }
         }
+        var out: [Network] = []
         for i in sequence(first: list, next: { $0?.pointee.ifa_next }) {
             guard let i = i?.pointee, let a = i.ifa_addr, let m = i.ifa_netmask, a.pointee.sa_family == sa_family_t(AF_INET),
                   i.ifa_flags & UInt32(IFF_POINTOPOINT) == 0 else { continue }
-            let mine = bytes(a), mask = bytes(m)
-            if (0..<4).allSatisfy({ mine[$0] & mask[$0] == ip[$0] & mask[$0] }) { return mine }
+            out.append(Network(address: bytes(a), mask: bytes(m)))
         }
-        return nil
+        return out
+    }
+
+    /// The address that packets to `ip` leave from. Sends nothing.
+    static func source(towards ip: [UInt8]) -> [UInt8]? {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var a = Address(ip, 9).raw, n = socklen_t(16)
+        let ok = withUnsafeMutablePointer(to: &a) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, 16) == 0 && getsockname(fd, $0, &n) == 0 }
+        }
+        return ok ? withUnsafeBytes(of: a.sin_addr) { Array($0) } : nil
     }
 }

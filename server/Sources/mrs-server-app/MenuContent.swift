@@ -68,6 +68,9 @@ struct MenuContent: View {
     static func detail(for display: DiscoveredDisplay, session: DisplaySession?) -> String {
         var parts = [display.resolutionLabel]
         if !display.model.isEmpty { parts.append(display.model) }
+        if let problem = session?.captureProblem, session?.state != .failed {
+            return (parts + [problem]).joined(separator: " · ")
+        }
         switch session?.state {
         case .streaming: parts.append(session?.isClone == true ? "mirroring · keyboard and trackpad on" : "on")
         case .creatingDisplay, .connecting: parts.append("turning on…")

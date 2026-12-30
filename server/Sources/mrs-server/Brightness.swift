@@ -24,7 +24,7 @@ import Foundation
 ///
 /// On the BGRA path the same substitution is 0.525ms against 0.151ms.
 public final class BrightnessLUT: @unchecked Sendable {
-    /// 0.0 ... 1.0, as the user set it.
+    /// 0.0 ... `most`, as the user set it.
     public let scale: Double
 
     /// Per-channel tables for the ARGB8888 path. Nil when unscaled, which is the
@@ -49,10 +49,19 @@ public final class BrightnessLUT: @unchecked Sendable {
     /// contrast curve rather than a dimmer screen.
     let luma: [Pixel_8]?
 
+    /// Above 1 the middle tones are lifted, for old tubes that have grown dark. A plain factor would
+    /// push everything bright into one white.
+    public static let most = 2.0
+
+    /// 0 ... 1 in and out; black stays black, and above 1 white stays white.
+    static func curve(_ x: Double, _ k: Double) -> Double {
+        k <= 1 ? x * k : k * x / (1 + (k - 1) * x)
+    }
+
     public init(scale: Double) {
-        let k = min(max(scale, 0), 1)
+        let k = min(max(scale, 0), Self.most)
         self.scale = k
-        if k >= 1.0 {
+        if k == 1.0 {
             // Nil, not an identity table. The unscaled case is the default and
             // the fast path exists for it: a nil table keeps the encoder on the
             // `memcpy` it was already doing, so a server nobody has dimmed
@@ -66,8 +75,8 @@ public final class BrightnessLUT: @unchecked Sendable {
         var luma = [Pixel_8](repeating: 0, count: 256)
         for i in 0..<256 {
             let v = Double(i)
-            rgb[i] = Pixel_8(min(255, max(0, (v * k).rounded())))
-            luma[i] = Pixel_8(min(255, max(0, (16 + (v - 16) * k).rounded())))
+            rgb[i] = Pixel_8(min(255, max(0, (255 * Self.curve(v / 255, k)).rounded())))
+            luma[i] = Pixel_8(min(255, max(0, (16 + 219 * Self.curve(min(1, max(0, (v - 16) / 219)), k)).rounded())))
         }
         self.rgb = rgb
         self.luma = luma

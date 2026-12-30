@@ -1,3 +1,4 @@
+import NetBoot
 import StickWriter
 import SwiftUI
 
@@ -18,6 +19,7 @@ struct OtherMacsTab: View {
             SetupFields(setup: setup)
             usb
             network
+            if net.on, NetBootModel.files?.hasOpenFirmware == true { openFirmware }
             if net.on { log }
         }
         .formStyle(.grouped)
@@ -80,6 +82,22 @@ struct OtherMacsTab: View {
             }
             if let p = net.problem {
                 Label(p, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var openFirmware: some View {
+        Section("iMac G3") {
+            Text("An iMac G3 does not start from USB, so this Mac starts it over the network cable, and it goes on from the stick written above. Plug in the stick, hold ⌘⌥O F while you switch the iMac on, and type the first line. The iMac says when it wants the second, and what is missing if something is. Open Firmware uses the US keyboard layout.")
+                .font(.callout).foregroundStyle(.secondary)
+            TextField("Address for the iMac", text: $net.clientAddress, prompt: Text("a free one on this network"))
+                .task { await net.suggestAddress() }
+            if let line = OpenFirmware.command(client: net.clientAddress) {
+                Text("\(line)\n\(OpenFirmware.word)")
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+            } else if !net.clientAddress.isEmpty {
+                Text("Enter a free address on the same network as this Mac.").font(.callout).foregroundStyle(.secondary)
             }
         }
     }

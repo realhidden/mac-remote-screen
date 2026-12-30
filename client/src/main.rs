@@ -95,7 +95,7 @@ pub struct Opts {
     pub display_delay: u64,
     /// Draw the on-screen performance HUD. See `print_help`.
     pub hud: HudMode,
-    /// Initial software brightness of the streamed image, 0.0-1.0. Sent to the
+    /// Initial software brightness of the streamed image, 0.0-2.0. Sent to the
     /// server over the wire and re-sent on every (re)connect. See `print_help`.
     pub brightness: Option<f64>,
     /// Initial panel backlight, 0-100. This machine's own LCD, not the picture.
@@ -248,7 +248,7 @@ fn print_help() {
   --display <auto|fb|sdl|null|off>
   --width N --height N --fps N --frames N
   --display-delay N      keep text console visible N seconds before graphics
-  --brightness F         software brightness of the streamed image, 0.0-1.0.
+  --brightness F         software brightness of the streamed image, 0.0-2.0.
                          Dims the PICTURE on the server, not any backlight:
                          the display being streamed is a virtual one and has
                          no backlight to move. Sent over the control channel
@@ -798,11 +798,16 @@ mod panel {
 /// several presses in a row.
 const IMAGE_BRIGHTNESS_STEP: f64 = 0.1;
 
+/// Remembered across restarts: an old tube stays dark.
+const IMAGE_BRIGHTNESS_FILE: &str = "/etc/mrs-brightness";
+
 /// Move the *image* brightness by `delta`, clamping at both ends, and report the
 /// new value. The wire send is the control reporter's job, on the next tick.
 fn step_image_brightness(delta: f64) -> u32 {
     let current = source::remote::image_brightness_milli() as f64 / 1000.0;
-    let milli = source::remote::set_image_brightness(current + delta);
+    // Not down to 0: a black picture looks like a machine that hangs.
+    let milli = source::remote::set_image_brightness((current + delta).max(IMAGE_BRIGHTNESS_STEP));
+    let _ = std::fs::write(IMAGE_BRIGHTNESS_FILE, format!("{milli}\n"));
     log::info!(
         "[MRS 27] image brightness {:.0}% (server-side, the streamed picture)",
         milli as f64 / 10.0
@@ -836,9 +841,9 @@ fn step_panel_brightness(dir: i32) {
             }
         }
         Err(panel::Error::Unsupported(e)) => {
-            // Once, and quietly. A machine with no backlight is not broken, and
-            // the client is still streaming.
-            log::info!("[MRS 28] panel backlight unavailable: {e}");
+            // No backlight to move (an iMac's tube): the keys change the picture instead.
+            log::debug!("[MRS 28] panel backlight unavailable: {e}");
+            step_image_brightness(dir as f64 * IMAGE_BRIGHTNESS_STEP);
         }
         Err(e) => log::warn!("[MRS 28] cannot read the panel backlight: {e}"),
     }
@@ -865,7 +870,8 @@ impl display::metrics::Metric for ImageBrightness {
     }
     fn sample(&mut self, _cx: &display::metrics::Ctx) -> Option<display::metrics::Field> {
         let milli = source::remote::image_brightness_milli();
-        Some(display::metrics::Field::bar(format!("{:.0}%", milli as f64 / 10.0), milli as f64 / 1000.0))
+        Some(display::metrics::Field::bar(format!("{:.0}%", milli as f64 / 10.0),
+            milli as f64 / source::remote::MAX_BRIGHTNESS_MILLI as f64))
     }
 }
 
@@ -1795,7 +1801,8 @@ fn main() {
         unsafe { setpriority(0, 0, -17) }; // 0, 0: this process
     }
 
-    if let Some(v) = o.brightness {
+    let saved = || std::fs::read_to_string(IMAGE_BRIGHTNESS_FILE).ok()?.trim().parse::<f64>().ok().map(|m| m / 1000.0);
+    if let Some(v) = o.brightness.or_else(saved) {
         let milli = source::remote::set_image_brightness(v);
         log::info!(
             "[MRS 27] image brightness set to {:.0}% (streamed picture; the panel is separate)",
@@ -1899,7 +1906,7 @@ fn main() {
     ui::roam::start();
     let mut canvas = ui::canvas::Canvas::new(nw, nh);
     let mut saved_backlight: Option<u32> = None;
-    let mut suspend_at: Option<std::time::Instant> = None;
+    let mut lid_exit: Option<(std::time::Instant, i32)> = None;
     let mut idle_backlight: Option<u32> = None;
     // A previous mrsd that was killed while the panel was blanked leaves the backlight at 0,
     // and nothing would ever turn it on again: start lit.
@@ -1974,9 +1981,10 @@ fn main() {
                     standby.set_blanked(true);
                 }
                 log::info!("[MRS 32] lid closed: sleeping (stream dropped, advert withdrawn)");
-                suspend_at = lid::suspend_enabled().then(|| now + lid::SUSPEND_AFTER);
+                lid_exit = lid::after_close(std::env::var("MRS_SUSPEND").ok().as_deref())
+                    .map(|(wait, status)| (now + wait, status));
             } else {
-                suspend_at = None;
+                lid_exit = None;
                 wake_panel(display.as_mut(), &mut saved_backlight);
                 standby.set_blanked(false);
                 standby.touch(now);
@@ -1986,16 +1994,17 @@ fn main() {
             }
         }
         if lid.closed() && !standby.busy() {
-            if suspend_at.is_some_and(|t| now >= t) {
+            if let Some((_, status)) = lid_exit.filter(|(at, _)| now >= *at) {
                 // The next mrsd starts with whatever backlight it finds.
                 if let Some(v) = saved_backlight.take() {
                     let _ = panel::set(v);
                 }
-                log::info!("[MRS 32] lid closed: suspending (S3 via rc)");
+                let what = if status == lid::EXIT_OFF { "switching off" } else { "suspending (S3)" };
+                log::info!("[MRS 32] lid closed: {what} via rc");
                 #[cfg(target_os = "netbsd")]
-                crate::display::fb::release_and_exit(lid::EXIT_SUSPEND);
+                crate::display::fb::release_and_exit(status);
                 #[cfg(not(target_os = "netbsd"))]
-                std::process::exit(lid::EXIT_SUSPEND);
+                std::process::exit(status);
             }
             while ui_rx.try_recv().is_ok() {}
             std::thread::sleep(std::time::Duration::from_millis(250));

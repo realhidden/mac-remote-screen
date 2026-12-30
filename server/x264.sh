@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 COMMIT=b35605ace3ddf7c1a5d67a2eb553f034aef41d55 # stable, 0.165.3222
-BUILT="$COMMIT group between90"
+BUILT="$COMMIT group between500"
 [ "$(cat .x264/commit 2>/dev/null)" = "$BUILT" ] && exit 0
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 git init -q "$T"
@@ -30,6 +30,7 @@ open(sys.argv[1], "w").write(s)
 PY
 # Motion vectors between pixels cost a slow CPU up to three filter passes, so they have to be worth it:
 # film took an iMac G4 8-9% less time for 1.4% more data and the same quality (SSIM 0.9917, 0.9916).
+# That was a weight of 90; 500 takes an iMac G3 another 4% off for 3% more data.
 python3 -I - "$T/encoder/me.c" <<'PY'
 import sys
 s = open(sys.argv[1]).read()
@@ -38,7 +39,7 @@ for a, b in (
 static ALWAYS_INLINE int mrs_between( x264_t *h, int mx, int my )
 {
     static const uint8_t w[16] = { 0,2,2,2, 2,3,4,3, 2,4,4,4, 2,3,4,3 };
-    return w[(my&3)*4+(mx&3)] * 90 * h->mb.i_qp / 26 >> 1;
+    return w[(my&3)*4+(mx&3)] * 500 * h->mb.i_qp / 26 >> 1;
 }
 
 #define COST_MV_SAD( mx, my ) \\

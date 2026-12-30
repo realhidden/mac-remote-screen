@@ -5,7 +5,7 @@ Turns an old Mac into a second screen for a new one. The old Mac starts from a U
 ![The other Mac, waiting](docs/standby.png)
 
 - A real display for macOS: arrange, extend or mirror it in System Settings > Displays.
-- Intel Macs from 2006 to 2015, and PowerPC G3/G4. One stick starts them all.
+- Intel Macs from 2006 to 2015, and PowerPC G3/G4 (not G5). One stick starts them all.
 - Up to 60 fps over WiFi. Slow Macs keep the full resolution and show fewer frames.
 - Sound, volume and brightness keys, 2, 3 and 4 finger gestures, keyboard light, battery on the screen.
 - The old Mac's camera and microphone as devices on the new one.
@@ -39,6 +39,8 @@ macOS asks for Screen Recording again after an update, because the app has no Ap
 
 Settings > **Other Macs** also lets Intel Macs on a cable start from the app, without a stick: hold Option and choose "MacRemoteScreen (Network)", or hold N. They get the same WiFi, ssh key and firmware as a stick, and the log on that page shows how far they are. It is new: tried on one MacBook Air 2012 with a USB network adapter so far.
 
+An iMac G3 does not start from USB, but it can use the stick once it runs. Plug in the stick and a cable, hold ⌘⌥O F when you switch it on, and type the two lines that the same page shows under "iMac G3".
+
 ### If something does not work
 
 - *The stick is not in the Option screen:* PowerPC Macs take up to a minute to look. Try another USB port. On some PowerPC Macs only Open Firmware starts it: hold ⌘⌥O F when you switch it on, then type `boot usb1/disk@1:2,\ofboot.b` (or `usb0`, for the other port).
@@ -54,7 +56,9 @@ Settings > **Other Macs** also lets Intel Macs on a cable start from the app, wi
 | MacBook Air 2013 to 2017 | BCM4360 | works with an earlier driver; the one in this repository is a rewrite that has not run on the chip yet |
 | MacBook Pro 2012 | BCM4331 | works, 2.4 GHz at 802.11g speed |
 | MacBook 2006, 2010 | Atheros, Broadcom | starts and shows a screen |
-| iBook G4, iMac G4 | BCM4306, AirPort | works; a cable is better |
+| iBook G4 | BCM4306 (AirPort Extreme) | works; a cable is better |
+| iMac G4 (2002), and others with the first AirPort card (802.11b) | none: the card does not know WPA | works with a cable |
+| iMac G3 (1998, 233 MHz) | cable | works, about 25 frames a second for a film; starts with the help of the app |
 | other Macs from 2000 to 2015 | | may work. Tell us. |
 
 A USB Ethernet adapter helps wherever the built-in WiFi does not work.

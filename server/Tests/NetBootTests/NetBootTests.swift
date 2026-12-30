@@ -80,6 +80,51 @@ final class NetBootTests: XCTestCase {
         s.stop()
     }
 
+    /// What an iMac G3 fetches, the way its Open Firmware does, next to the Intel loader.
+    func testOpenFirmwareGetsItsFilesByName() throws {
+        let script = Data("\\ a @SERVER@,x,@CLIENT@\n: b ;\r\n".utf8), kernel = Data((0..<51_200).map { UInt8(truncatingIfNeeded: $0 / 3) })
+        let base = UInt16(20000 + getpid() % 20000) + 10, notes = Notes()
+        let files = NetBootFiles(loader: Data("loader".utf8), blocks: [:], typed: ["mrsnet.fth": script, "netbsd-g3.gz": kernel])
+        XCTAssertFalse(files.hasOpenFirmware)
+        let s = NetBootServer(files: files, name: "x", ports: (base, base + 1, base + 2)) { if case .note(_, let n) = $0 { notes.add(n) } }
+        try s.start()
+        defer { s.stop() }
+        func get(_ name: String) throws -> Data? {
+            let (fd, to) = socket(base + 1)
+            defer { close(fd) }
+            to.send(Data([0, 1]) + Data("\(name)\0octet\0blksize\01024\0".utf8), fd)
+            var got = Data()
+            for n in 1... {
+                let (d, from) = try XCTUnwrap(Address.receive(fd))
+                if d[1] == 5 { return nil }
+                XCTAssertEqual(Array(d.prefix(4)), [0, 3, UInt8(n >> 8), UInt8(n & 255)])   // no word about options
+                got += d.dropFirst(4)
+                from.send(Data([0, 4]) + d[2..<4], fd)
+                if d.count < 516 { break }
+            }
+            return got
+        }
+        XCTAssertEqual(try get("mrsnet.fth"), Data("\\ a 127.0.0.1,x,127.0.0.1\r: b ;\r".utf8))
+        XCTAssertEqual(try get("\\MRSNET.FTH")?.count, 32)
+        XCTAssertEqual(try get("netbsd-g3.gz"), kernel)         // a whole number of blocks: an empty one ends it
+        XCTAssertNil(try get("ofwboot.xcf"))                    // never the Intel loader instead
+        XCTAssertTrue(s.loaded.isEmpty)                         // so no settings for it
+        Thread.sleep(forTimeInterval: 0.2)
+        XCTAssertTrue(notes.all.contains("Has mrsnet.fth. Type mrs-net there now"), "\(notes.all)")
+    }
+
+    func testLineForOpenFirmware() throws {
+        XCTAssertEqual(OpenFirmware.command(client: " 127.0.0.9 "), "boot enet:127.0.0.1,mrsnet.fth,127.0.0.9")
+        for bad in ["", "127.0.0.1", "127.0.0", "127.0.0.300", "127.0.0.9.1", "127.0.0.0", "127.255.255.255", "192.0.2.7", "iMac"] {
+            XCTAssertNil(OpenFirmware.command(client: bad), bad)
+        }
+        // With several networks that hold it, the address that answers come from.
+        for n in Address.networks() where n.address[0] != 127 {
+            let other = Array(n.address.prefix(3)) + [n.address[3] == 77 ? 78 : 77]
+            XCTAssertEqual(Address.local(for: other), Address.source(towards: other))
+        }
+    }
+
     func testServesEverythingOverRealSockets() throws {
         let loader = Data((0..<5000).map { UInt8(truncatingIfNeeded: $0 / 7) }), root = Data((0..<40_000).map { UInt8(truncatingIfNeeded: $0 / 5) })
         let base = UInt16(20000 + getpid() % 20000), notes = Notes()

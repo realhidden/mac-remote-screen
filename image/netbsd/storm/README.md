@@ -255,8 +255,9 @@ Their firmware: `driver/firmware/README.md`.
 - `MacRemoteScreen-stick.img.xz`: the Mac app has it inside and writes it (Settings > Other Macs). WiFi, an ssh key and
   firmware go into a partition of their own, `mrs-setup`, and every system on the stick takes them over when it starts.
 - `netboot.efi`, `netbsd*.xz`, `netroot*.xz`: what Intel Macs get over the network (the same page). The settings go along, behind the root.
+- `ofwboot.xcf`, `netbsd-g3.gz`: what an iMac G3 gets, after `macppc/mrsnet.fth`, for a line typed into its Open Firmware (the page shows it). Its root is on the stick (`kernel/build.sh CONF=MRSUSB ROOT_ON=sd0a`). That kernel asks for the stick on the screen and waits for it. `mrs-verbose` instead of `mrs-net` shows all of its messages.
 
-Tests: `tests/qemu-stick.py`, `tests/qemu-netboot.py`.
+Tests: `tests/qemu-stick.py`, `tests/qemu-netboot.py`, `tests/qemu-netboot-g3.py`.
 
 ## Tests (QEMU, real NetBSD)
 

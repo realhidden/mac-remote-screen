@@ -18,6 +18,8 @@ final class DisplaySession: ObservableObject, Identifiable {
 
     @Published var state: State = .connecting
     @Published var statusDetail: String = ""
+    /// macOS delivers no picture of the display: why, for the menu. The session goes on.
+    @Published private(set) var captureProblem: String?
 
     private let fps: Int
     private let bitrate: Int
@@ -214,7 +216,8 @@ final class DisplaySession: ObservableObject, Identifiable {
                 pipe?.submit(frame)
                 if firstFrame.testAndSet() { Task { @MainActor in self?.didStartStreaming() } }
             },
-            onError: { [weak self] message in Task { @MainActor in self?.fail(message) } })
+            onError: { [weak self] message in Task { @MainActor in self?.fail(message) } },
+            onSilent: { [weak self] message in Task { @MainActor in self?.captureProblem = message } })
         capture.start()
         self.capture = capture
     }
@@ -317,9 +320,7 @@ final class DisplaySession: ObservableObject, Identifiable {
     private func syncAudio() {
         guard wantAudio, let pipe else { return }
         if isClone && audioCapture == nil {
-            let capture = SystemAudioCapture { [weak pipe] pcm in
-                for r in AudioWire.records(pcm) { pipe?.send(r) }
-            }
+            let capture = SystemAudioCapture { [weak pipe] pcm in pipe?.sound(pcm) }
             capture.start()
             audioCapture = capture
         } else if !isClone, let capture = audioCapture {
@@ -345,6 +346,7 @@ final class DisplaySession: ObservableObject, Identifiable {
                         case .frameAck(let ts): pipe.acked(ts)
                         case .brightness(let level): pipe.setBrightness(level)
                         case .slow: pipe.makeEasy()
+                        case .sound(let bits): pipe.wantsSound(bits)
                         case .clientFPS, .keepalive: break
                         default: rest.append(message)
                         }
@@ -377,8 +379,8 @@ final class DisplaySession: ObservableObject, Identifiable {
             injector.handle(events)
         case .mic(let pcm):
             if let micFeed { micFeed.write(pcm) } else if isClone { micPlayback?.write(pcm) }
-        case .frameAck, .brightness, .clientFPS, .keepalive, .slow, .unhandled:
-            break // the first two are FramePipe's, see `receive`
+        case .frameAck, .brightness, .clientFPS, .keepalive, .slow, .sound, .unhandled:
+            break // most are FramePipe's, see `receive`
         }
     }
 }

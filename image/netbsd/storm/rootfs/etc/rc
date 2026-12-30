@@ -75,7 +75,8 @@ if [ "$usbroot" = 1 ] || [ "${rdev#md}" != "$rdev" ]; then
 fi
 
 # Appliance settings, all optional: server=host:port, ip=, mask=, wifi_ssid=,
-# wifi_psk=, sshd=1, debug_tty=/dev/dty00, suspend=0 (lid close: soft sleep only, no S3),
+# wifi_psk=, sshd=1, debug_tty=/dev/dty00, suspend=0 (lid close: soft sleep only, no S3)
+# or suspend=off (switch off after a minute with the lid closed; the power button starts it),
 # watchdog=0 (when the picture is stuck for a minute, do not stop and show where).
 server= ip= mask=255.255.255.0 sshd=0 selftest=0 tailscale_authkey= suspend=1 watchdog=1
 [ -r /etc/mrs.conf ] && . /etc/mrs.conf
@@ -98,9 +99,11 @@ dmesg | grep -q 'wsdisplay0 at radeonfb' && export MRS_FB_LE=1
         out=${debug_tty:-/var/log/mrsd.log}
         MRS_USB_ROOT=$usbroot MRS_SUSPEND=$suspend MRS_WATCHDOG=$watchdog /usr/local/bin/mrsd --display fb ${server:+--server "$server"} >>"$out" 2>&1
         # 3: another copy holds the display. 4: the lid stayed closed; S3, then a fresh mrsd.
+        # 5: the same with suspend=off.
         case $? in
         3) sleep 30 ;;
         4) sh /etc/mrs-sleep ;;
+        5) /sbin/shutdown -p now "lid closed"; sleep 60 ;;
         *) sleep 1 ;;
         esac
     done
@@ -228,8 +231,9 @@ if [ "$sshd" = 1 ] && [ -x /usr/sbin/sshd ] && [ -s /root/.ssh/authorized_keys ]
         mkdir -p /var/run/ssh; hk=/var/run/ssh/ssh_host_ed25519_key
         ssh-keygen -q -t ed25519 -N '' -f "$hk" >/dev/null 2>&1
     fi
-    # -e: log to stderr (there is no syslogd); a start failure also goes to the appliance log
-    if /usr/sbin/sshd -e -h "$hk" 2>>/var/log/sshd.log; then
+    # A file for its log (there is no syslogd; -e would lose all after the start). Shift shows it.
+    sysctl -qw kern.logsigexit=1 2>/dev/null
+    if /usr/sbin/sshd -E /var/log/sshd.log -o LogLevel=VERBOSE -h "$hk"; then
         log "sshd: listening (host key $hk)"
     else
         log "sshd: failed: $(echo $(cat /var/log/sshd.log))"

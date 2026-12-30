@@ -31,8 +31,8 @@ pub const CONTROL_MAGIC: u8 = b'E';
 /// display, so its speakers and microphone stand in for the Mac's.
 pub const AUDIO_MAGIC: u8 = b'A';
 /// The only PCM format on the wire: signed 16-bit little-endian, 48 kHz. Stereo for the speakers,
-/// mono for the microphone. Raw, not compressed: a LAN has the bandwidth (1.5 Mbit/s) and the old
-/// CPUs have no cycles to spare for a codec.
+/// mono for the microphone. The speakers' may come compressed, see `adpcm`: for a slow CPU the
+/// packets of raw sound (1.5 Mbit/s) are more work than taking it apart.
 pub mod audio {
     pub const RATE: u32 = 48_000;
     pub const SPEAKER_CHANNELS: u16 = 2;
@@ -43,6 +43,46 @@ pub mod audio {
     pub const CHUNK_MS: usize = 10;
     /// Largest audio payload either side accepts.
     pub const MAX_PAYLOAD: usize = 4096;
+    /// In the flags of an audio record: the payload is `adpcm`, not PCM.
+    pub const FLAG_ADPCM: u8 = 0x01;
+}
+
+/// Stereo sound at a quarter of the size, IMA ADPCM with a multiplication instead of its three
+/// rounded additions. The Mac's half is `Adpcm` in server/Sources/mrs-server/AudioBridge.swift.
+///
+/// A record: for left and right the first sample (s16 BE), the step's index and a zero; then one
+/// byte a frame, left in the low half. So each can be taken apart without the one before.
+pub mod adpcm {
+    const STEP: [i32; 89] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+        107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+        876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428,
+        4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350,
+        22385, 24623, 27086, 29794, 32767,
+    ];
+    const NEXT: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
+
+    /// Stereo samples. None from a record too short to be one.
+    pub fn decode(record: &[u8]) -> Vec<i16> {
+        if record.len() < 8 {
+            return Vec::new();
+        }
+        let (head, body) = record.split_at(8);
+        let start = |h: &[u8]| (i16::from_be_bytes([h[0], h[1]]) as i32, h[2].min(88) as i32);
+        let (mut left, mut right) = (start(&head[..4]), start(&head[4..]));
+        let next = |(v, i): &mut (i32, i32), code: u8| {
+            let d = ((2 * (code as i32 & 7) + 1) * STEP[*i as usize]) >> 3;
+            *v = (if code & 8 != 0 { *v - d } else { *v + d }).clamp(-32768, 32767);
+            *i = (*i + NEXT[code as usize & 7]).clamp(0, 88);
+            *v as i16
+        };
+        let mut out = vec![0; body.len() * 2];
+        for (f, &b) in out.chunks_exact_mut(2).zip(body) {
+            f[0] = next(&mut left, b & 15);
+            f[1] = next(&mut right, b >> 4);
+        }
+        out
+    }
 }
 
 /// Per-frame flags. `0x01` = keyframe (IDR / independently decodable).
@@ -52,6 +92,12 @@ pub const FLAG_FINAL: u8 = 0x02;
 /// Client -> server only, no payload, first on a connection: decoding is hard work here, send the
 /// stream that takes little of it. (The same bit is `FLAG_KEYFRAME` in the other direction.)
 pub const FLAG_SLOW: u8 = 0x01;
+/// Client -> server only, one payload byte, first on a connection and whenever it changes: which
+/// sound the screen has a use for. `SOUND_ON`: any at all (not muted). `SOUND_ADPCM`: it knows `adpcm`.
+/// A client that never says it gets PCM. (The same bit is `FLAG_FINAL` in the other direction.)
+pub const FLAG_SOUND: u8 = 0x02;
+pub const SOUND_ON: u8 = 1;
+pub const SOUND_ADPCM: u8 = 2;
 /// Set on a control record to say the server is stopping on purpose, so the
 /// client can report that instead of sitting on a dead socket until its read
 /// timeout fires.
@@ -367,5 +413,35 @@ mod tests {
         // Crucially not a shutdown: a static screen must not look like a stop.
         assert!(!f.is_end_of_stream());
         assert!(!f.is_keyframe());
+    }
+}
+
+#[cfg(test)]
+mod adpcm_tests {
+    use super::adpcm::decode;
+
+    /// The record server/Tests/BrightnessTests/AdpcmTests.swift makes.
+    #[test]
+    fn takes_apart_what_the_mac_makes() {
+        let record = [
+            0xdc, 0xd8, 0x00, 0x00, 0x7f, 0xff, 0x00, 0x00, 0x00, 0xf7, 0xf7, 0xf7,
+            0xf7, 0x67, 0xf7, 0xf7, 0xf3, 0xf2, 0x63, 0xf4, 0xe4, 0x03, 0x83, 0x75,
+            0xd3, 0x84, 0x03, 0x04,
+        ];
+        let want: [i16; 40] = [
+            -9000, 32767, -8987, 32754, -8957, 32724, -8894, 32661, -8758, 32525,
+            -8464, 32767, -7833, 32244, -6476, 31123, -5118, 28720, -4237, 23566,
+            -3116, 32767, -1805, 13189, -218, -23186, 1275, -19091, 2633, -22815,
+            4573, 27971, 6380, -17083, 8492, -21178, 10480, -17454, 12804, -14069,
+        ];
+        assert_eq!(decode(&record), want);
+    }
+
+    #[test]
+    fn survives_rubbish() {
+        assert!(decode(&[1; 7]).is_empty());
+        for b in 0..=255u8 {
+            assert_eq!(decode(&[b; 1032]).len(), 1024 * 2);
+        }
     }
 }

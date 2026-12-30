@@ -27,6 +27,10 @@ final class NetBootModel: ObservableObject {
             apply()
         }
     }
+    /// What an iMac G3 calls itself while it loads: its line in Open Firmware says so.
+    @Published var clientAddress = UserDefaults.standard.string(forKey: "netBootClient") ?? "" {
+        didSet { UserDefaults.standard.set(clientAddress, forKey: "netBootClient") }
+    }
     @Published private(set) var problem: String?
     @Published private(set) var log: [Line] = []
     private var server: NetBootServer?
@@ -48,6 +52,13 @@ final class NetBootModel: ObservableObject {
                 add(d.host, "A screen is up: \(d.name)\(d.model.isEmpty ? "" : ", \(d.model)")")
             }
         }
+    }
+
+    /// Finds one when there is none, or when this Mac has moved to another network.
+    func suggestAddress() async {
+        guard Self.files?.hasOpenFirmware == true, OpenFirmware.command(client: clientAddress) == nil else { return }
+        let before = clientAddress
+        if let free = await OpenFirmware.freeAddress(), clientAddress == before { clientAddress = free }
     }
 
     // MARK: what they get

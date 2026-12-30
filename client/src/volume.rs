@@ -42,6 +42,7 @@ pub fn step(dir: i32) {
             let _ = std::fs::write(FILE, format!("{}%\n", l * 100 / MAX));
         }
     }
+    crate::source::remote::wake_reporter(); // the Mac sends nothing to a muted screen
     log::info!("[MRS 62] volume {}", label());
 }
 
@@ -55,8 +56,8 @@ pub fn share() -> f64 {
     if MUTED.load(Relaxed) { 0.0 } else { LEVEL.load(Relaxed) as f64 / MAX as f64 }
 }
 
-/// Scale interleaved stereo s16le samples to the current volume.
-pub fn apply(pcm: &mut [u8]) {
+/// Scale interleaved stereo samples to the current volume.
+pub fn apply(pcm: &mut [i16]) {
     let to = gain(if MUTED.load(Relaxed) { 0 } else { LEVEL.load(Relaxed) });
     scale(pcm, GAIN.swap(to, Relaxed), to);
 }
@@ -67,17 +68,23 @@ fn gain(level: usize) -> i32 {
 }
 
 /// From one gain to the other over the length of `pcm`, so that a step does not click.
-fn scale(pcm: &mut [u8], from: i32, to: i32) {
+fn scale(pcm: &mut [i16], from: i32, to: i32) {
     if from == 65536 && to == 65536 {
         return;
     }
-    let n = (pcm.len() / 4).max(1) as i64;
-    for (i, frame) in pcm.chunks_mut(4).enumerate() {
-        let g = from as i64 + (to - from) as i64 * (i as i64 + 1).min(n) / n;
-        for s in frame.chunks_exact_mut(2) {
-            let v = i16::from_le_bytes([s[0], s[1]]) as i64;
-            s.copy_from_slice(&(((v * g) >> 16) as i16).to_le_bytes());
+    // In 32 bits, which the largest just fits (-32768 * 65536), and without a division for each
+    // sample: on a G3 those were most of what sound cost.
+    let by = |frame: &mut [i16], g: i32| {
+        for s in frame {
+            *s = ((*s as i32 * g) >> 16) as i16;
         }
+    };
+    if from == to {
+        return by(pcm, to);
+    }
+    let n = (pcm.len() / 2).max(1) as i64;
+    for (i, frame) in pcm.chunks_mut(2).enumerate() {
+        by(frame, (from as i64 + (to - from) as i64 * (i as i64 + 1).min(n) / n) as i32);
     }
 }
 
@@ -86,9 +93,9 @@ mod tests {
     use super::*;
 
     fn scaled(samples: &[i16], from: i32, to: i32) -> Vec<i16> {
-        let mut b: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut b = samples.to_vec();
         scale(&mut b, from, to);
-        b.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()
+        b
     }
 
     #[test]
@@ -97,6 +104,11 @@ mod tests {
         assert_eq!(gain(MAX), 65536);
         assert_eq!(scaled(&s, gain(MAX), gain(MAX)), s);
         assert_eq!(scaled(&s, 0, 0), [0; 4]);
+        for l in 0..=MAX {
+            let g = gain(l);
+            let exact: Vec<i16> = s.iter().map(|&v| ((v as i64 * g as i64) >> 16) as i16).collect();
+            assert_eq!(scaled(&s, g, g), exact, "level {l}");
+        }
     }
 
     #[test]

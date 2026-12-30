@@ -13,7 +13,7 @@ struct ServerConfig {
     var codec: String = "raw-bgra" // "raw-bgra" | "h264"
     var bitrate: Int = 8_000_000
     var noBonjour: Bool = false
-    /// Initial software brightness for the streamed image, 0.0 - 1.0. The
+    /// Initial software brightness for the streamed image, 0.0 - 2.0. The
     /// client owns this at runtime over the control channel; this is only where
     /// a stream starts.
     var brightness: Double = 1.0
@@ -45,7 +45,7 @@ func parseArgs(_ args: [String]) -> ServerConfig {
               --virtual-display N   1 = drive a virtual display at WxH (default 0)
               --codec C       h264 | raw-bgra (default raw-bgra)
               --bitrate N     bits per second for h264 (default 8000000)
-              --brightness F  initial brightness of the streamed image, 0.0-1.0
+              --brightness F  initial brightness of the streamed image, 0.0-2.0
                              (default 1.0). Applied to the pixels sent, not to
                              any display; the client can change it at runtime.
               --no-bonjour    skip mDNS advertisement

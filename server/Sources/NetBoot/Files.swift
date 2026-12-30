@@ -4,6 +4,12 @@ import Foundation
 public struct NetBootFiles {
     let loader: Data
     private(set) var blocks: [String: Data]
+    /// What an iMac G3 asks for by name, from what is typed into its Open Firmware: the script
+    /// (image/netbsd/storm/macppc/mrsnet.fth), then what that loads. Its root is on a stick.
+    private let typed: [String: Data]
+    static let script = "mrsnet.fth"
+    private static let typedNames = [script, "ofwboot.xcf", "netbsd-g3.gz"]
+    public var hasOpenFirmware: Bool { typed.count == Self.typedNames.count }
 
     /// StickSetup.encoded(): WiFi, ssh key and firmware for the Macs that start from here.
     public var setup: Data? {
@@ -18,11 +24,33 @@ public struct NetBootFiles {
         var all: [String: Data] = [:]
         for n in ["netbsd.xz", "netroot.xz", "netbsd32.xz", "netroot32.xz"] { all[n] = try read(n) }
         blocks = all
+        typed = Self.typedNames.reduce(into: [:]) { $0[$1] = try? read($1) }
     }
 
-    init(loader: Data, blocks: [String: Data]) {
+    init(loader: Data, blocks: [String: Data], typed: [String: Data] = [:]) {
         self.loader = loader
         self.blocks = blocks
+        self.typed = typed
+    }
+
+    enum Named { case typed(String, Data), missing(String), other }
+
+    /// The file that a TFTP request names, for Open Firmware. Everything else is for the Intel
+    /// firmware, which has one file to ask for.
+    func named(_ request: Data, server: [UInt8], client: [UInt8]) -> Named {
+        let path = String(decoding: request.dropFirst(2).prefix { $0 != 0 }, as: UTF8.self)
+        let name = path.split { $0 == "/" || $0 == "\\" }.last?.lowercased() ?? ""
+        guard Self.typedNames.contains(name) else { return .other }
+        guard var d = typed[name] else { return .missing(name) }
+        if name == Self.script {
+            // Open Firmware wants its lines to end the old way.
+            let text = String(decoding: d, as: UTF8.self)
+                .replacingOccurrences(of: "@SERVER@", with: Address(server, 0).text)
+                .replacingOccurrences(of: "@CLIENT@", with: Address(client, 0).text)
+                .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r")
+            d = Data(text.utf8)
+        }
+        return .typed(name, d)
     }
 
     /// The loader with both addresses in the places it has for them (efiboot/efinetload.c); the
@@ -73,7 +101,16 @@ struct TFTPTransfer {
     private(set) var acked = -1      // the options count as block 0
     private let options: [(String, Int)]
 
-    /// The transfer a read request asks for. Whatever file it names: there is one.
+    /// The bare protocol, whatever was asked: blocks of 512. All that Open Firmware is known to take.
+    init?(plain data: Data, request: Data) {
+        guard request.count > 4, request.prefix(2) == Data([0, 1]) else { return nil }
+        self.data = data
+        blockSize = 512
+        options = []
+        acked = 0
+    }
+
+    /// The transfer a read request asks for.
     init?(request: Data, data: Data) {
         let b = [UInt8](request)
         guard b.count > 4, b[0] == 0, b[1] == 1 else { return nil }
@@ -93,6 +130,8 @@ struct TFTPTransfer {
         options = said
         if said.isEmpty { acked = 0 }
     }
+
+    var part: Double { min(1, Double(max(0, acked) * blockSize) / Double(max(1, data.count))) }
 
     /// The packet to send now (again), or nil when all has arrived.
     var packet: Data? {

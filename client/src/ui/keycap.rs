@@ -1,6 +1,6 @@
 //! Key hints drawn as little key caps: `[Enter] join`. One look for every screen.
 
-use super::canvas::{rgb, Canvas, Color, BLACK};
+use super::canvas::{rgb, units, Canvas, Color, BLACK};
 
 const FACE: Color = rgb(30, 30, 36);
 const EDGE: Color = rgb(96, 96, 108);
@@ -32,16 +32,16 @@ fn arrow(key: &str) -> Option<(i32, i32)> {
 }
 
 fn cap_width(key: &str, u: usize) -> i32 {
-    let text = if arrow(key).is_some() { 0 } else { Canvas::text_width(key, u) as i32 + 8 * u as i32 };
-    text.max(CAP * u as i32)
+    let text = if arrow(key).is_some() { 0 } else { Canvas::text_width(key, u) as i32 + units(8, u) };
+    text.max(units(CAP, u))
 }
 
 pub fn keys_width(keys: &[&str], u: usize) -> i32 {
-    keys.iter().map(|k| cap_width(k, u) + 2 * u as i32).sum::<i32>() - 2 * u as i32
+    keys.iter().map(|k| cap_width(k, u) + units(2, u)).sum::<i32>() - units(2, u)
 }
 
 fn width(h: &Hint, u: usize) -> i32 {
-    keys_width(h.keys, u) + 5 * u as i32 + Canvas::text_width(h.label, u) as i32
+    keys_width(h.keys, u) + units(5, u) + Canvas::text_width(h.label, u) as i32
 }
 
 /// The caps alone, from `x`, tops at `y`.
@@ -49,7 +49,7 @@ pub fn draw_keys(cv: &mut Canvas, mut x: i32, y: i32, u: usize, keys: &[&str], a
     let uu = u as i32;
     let (edge, letter) = (accent.unwrap_or(EDGE), accent.unwrap_or(LETTER));
     for key in keys {
-        let (w, h) = (cap_width(key, u), CAP * uu);
+        let (w, h) = (cap_width(key, u), units(CAP, u));
         cv.fill(x, y, w, h, FACE);
         cv.outline(x, y, w, h, (uu / 2).max(1), edge);
         cv.fill(x, y + h - uu, w, uu, edge); // the front of the key
@@ -59,7 +59,7 @@ pub fn draw_keys(cv: &mut Canvas, mut x: i32, y: i32, u: usize, keys: &[&str], a
         }
         if let Some((dx, dy)) = arrow(key) {
             let (mx, my) = (x + w / 2, y + h / 2 - uu / 2);
-            let n = 3 * uu; // a triangle, row by row from its tip
+            let n = units(3, u); // a triangle, row by row from its tip
             for i in 0..n {
                 let at = i - n / 2;
                 if dx == 0 {
@@ -69,21 +69,21 @@ pub fn draw_keys(cv: &mut Canvas, mut x: i32, y: i32, u: usize, keys: &[&str], a
                 }
             }
         } else {
-            cv.text_centered(x + w / 2, y + 3 * uu - uu / 2, key, u, letter);
+            cv.text_centered(x + w / 2, y + units(3, u) - uu / 2, key, u, letter);
         }
-        x += w + 2 * uu;
+        x += w + units(2, u);
     }
 }
 
 /// A line of hints ending at `right`, the caps ending at `bottom`.
 pub fn draw(cv: &mut Canvas, right: i32, bottom: i32, u: usize, hints: &[Hint]) {
     let uu = u as i32;
-    let gap = 9 * uu;
+    let gap = units(9, u);
     let mut x = right + gap - hints.iter().map(|h| width(h, u) + gap).sum::<i32>();
-    let y = bottom - CAP * uu;
+    let y = bottom - units(CAP, u);
     for h in hints {
         draw_keys(cv, x, y, u, h.keys, None);
-        cv.text(x + keys_width(h.keys, u) + 5 * uu, y + 3 * uu - uu / 2, h.label, u, LABEL);
+        cv.text(x + keys_width(h.keys, u) + units(5, u), y + units(3, u) - uu / 2, h.label, u, LABEL);
         x += width(h, u) + gap;
     }
 }

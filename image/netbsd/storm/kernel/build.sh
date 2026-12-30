@@ -70,6 +70,453 @@ if new not in s:
     open(p, "w").write(s.replace(old, new))
     print("gem.c: TX FIFO threshold patch applied")
 PY
+# bm(4), the iMac G3's and Blue and White G3's network chip: the receive interrupt restarted the
+# link's negotiation, so every packet took the link down for seconds. Once, when it starts, is enough.
+# It also forgot the multicast addresses (Bonjour) with each new address, and reset the whole
+# chip for each one that was added.
+# machfb(4), their graphics: the firmware's picture stays as it is. The driver chose another mode and
+# worked out its clock from a 14.318 MHz crystal, whatever the firmware said (ATY,RefCLK). (idempotent)
+python3 - "$SRC/sys" <<'PY'
+import sys
+def patch(path, mark, edits):
+    p = sys.argv[1] + path; s = open(p).read()
+    if mark in s:
+        return
+    for old, new in edits:
+        assert s.count(old) == 1, f"{path} changed: {s.count(old)} x {old!r}"
+        s = s.replace(old, new)
+    open(p, "w").write(s)
+    print(path, "patched")
+# The 750 announces every line it claims with dcbz on the bus where memory is marked coherent, for other CPUs
+# it cannot have: 48 cycles each instead of 22, and the client claims all it draws. DMA is snooped either way.
+def coherent(path):
+    p = sys.argv[1] + path; s = open(p).read()
+    if "mrs_coherent" in s:
+        return
+    old = "\t\t\t\tpte_lo = PTE_M;\n\t\t\t\tbreak;"
+    assert s.count(old) == 2, f"{path} changed: {s.count(old)} x PTE_M"
+    s = s.replace(old, old.replace("PTE_M", "mrs_coherent()"))
+    at = "static inline register_t\nva_to_pteg("
+    assert s.count(at) == 1, f"{path} changed: no va_to_pteg()"
+    s = s.replace(at, "static inline register_t\nmrs_coherent(void)\n{\n\treturn (mfpvr() >> 16) == MPC750 ? 0 : PTE_M;\n}\n\n" + at)
+    open(p, "w").write(s); print(path, "patched")
+coherent("/arch/powerpc/oea/pmap.c")
+# cuda(4): the power button of an iMac G3 cut the power at once. The chip does that by itself unless it is told to
+# report the button, which Apple's driver does (AppleCuda, SET_POWER_MESSAGES). powerd then shuts down.
+patch("/arch/macppc/dev/cuda.c", "mrs_power", [
+    ("#include <dev/adb/adbvar.h>\n", "#include <dev/adb/adbvar.h>\n#include <dev/sysmon/sysmonvar.h>\n#include <dev/sysmon/sysmon_taskq.h>\n"),
+    ("\tuint32_t sc_i2c_read_len;\n", "\tuint32_t sc_i2c_read_len;\n\tstruct sysmon_pswitch sc_button;\n"),
+    ("static void\ncuda_final(device_t dev)\n{\n\tstruct cuda_softc *sc = device_private(dev);\n", r"""/* Tell the chip to report the button instead of cutting the power; again after each press, as Apple's driver does. */
+static int
+mrs_power_messages(struct cuda_softc *sc, int poll)
+{
+	uint8_t cmd[] = { CUDA_PSEUDO, 0x21, 1 };
+
+	return cuda_send(sc, poll, 3, cmd);
+}
+
+static void
+mrs_power_button(void *cookie)
+{
+	struct cuda_softc *sc = cookie;
+
+	sysmon_pswitch_event(&sc->sc_button, PSWITCH_EVENT_PRESSED);
+	for (int i = 0; i < 20 && mrs_power_messages(sc, 0) != 0; i++)
+		kpause("cudapwr", false, hz / 10, NULL);
+}
+
+/* data: CUDA_POWER, 0x02 the button of the machine or 0x04 of a keyboard, what */
+static int
+mrs_power_handler(void *cookie, int len, uint8_t *data)
+{
+	struct cuda_softc *sc = cookie;
+
+	printf("%s: power message %02x %02x\n", device_xname(sc->sc_dev), len > 1 ? data[1] : 0xff, len > 2 ? data[2] : 0xff);
+	if (len > 2 && ((data[1] == 0x02 && data[2] == 0) || data[1] == 0x04))
+		sysmon_task_queue_sched(0, mrs_power_button, sc);
+	return 0;
+}
+
+static void
+cuda_final(device_t dev)
+{
+	struct cuda_softc *sc = device_private(dev);
+
+	sysmon_task_queue_init();
+	sc->sc_button.smpsw_name = device_xname(dev);
+	sc->sc_button.smpsw_type = PSWITCH_TYPE_POWER;
+	if (sysmon_pswitch_register(&sc->sc_button) == 0) {
+		cuda_set_handler(sc, CUDA_POWER, mrs_power_handler, sc);
+		cuda_poll(sc);
+		if (mrs_power_messages(sc, 1) != 0)
+			aprint_error_dev(dev, "the power button cuts the power\n");
+	}
+"""),
+])
+patch("/arch/macppc/conf/files.macppc", "i2cbus, sysmon_power", [
+    ("device cuda : adb_bus, i2cbus\n", "device cuda : adb_bus, i2cbus, sysmon_power, sysmon_taskq\n"),
+])
+patch("/arch/macppc/dev/if_bm.c", "MRS:", [
+    ("\tether_mediachange(ifp);\n\n\tdbdma_continue(", "\t/* MRS: no ether_mediachange() here, it restarts the negotiation */\n\tdbdma_continue("),
+    ("\tbmac_init_dma(sc);\n\n\t/* Enable TX/RX */", "\tbmac_setladrf(sc);\n\tbmac_init_dma(sc);\n\n\t/* Enable TX/RX */"),
+    ("\tbmac_start(ifp);\n\n\tcallout_reset(", "\tbmac_start(ifp);\n\tether_mediachange(ifp);\n\n\tcallout_reset("),
+    ("\t\tifp->if_flags |= IFF_UP;\n\n\t\tbmac_init(sc);\n", "\t\tifp->if_flags |= IFF_UP;\n\n\t\tif ((ifp->if_flags & IFF_RUNNING) == 0)\n\t\t\tbmac_init(sc);\n"),
+    ("\t\t\t\tbmac_init(sc);\n\t\t\t\tbmac_setladrf(sc);\n",
+     "\t\t\t\tbmac_reset_bits(sc, RXCFG, RxMACEnable);\n\t\t\t\tdelay(100);\n\t\t\t\tbmac_setladrf(sc);\n\t\t\t\tbmac_set_bits(sc, RXCFG, RxMACEnable);\n"),
+])
+# Bad memory is found and left out at the start.
+patch("/arch/powerpc/oea/pmap.c", "pmap_leave_out_bad_memory", [
+    ("static u_int mem_cnt, avail_cnt;\n", r"""static u_int mem_cnt, avail_cnt;
+
+/*
+ * MRS: old memory. One iMac G3 has a row that never gives back what was written: programs crashed and packets
+ * came in damaged. Up to 256 MB is tested before anything uses it (4 s for 96 MB), the bad rows are left out.
+ */
+static void
+pmap_leave_out_bad_memory(void)
+{
+	extern paddr_t mrs_bad_memory[16];
+	paddr_t *bad = mrs_bad_memory, pa, s, e;
+	int i, j, p, n = 0;
+
+	if (physmem > btoc(256 * 1024 * 1024))
+		return;
+	for (p = 0; p < 2; p++) {
+		const uint32_t flip = p ? 0xffffffff : 0;
+		for (i = 0; i < avail_cnt; i++)
+			for (pa = MAX(avail[i].start, 0x4000); pa < avail[i].start + avail[i].size; pa += 4)
+				*(volatile uint32_t *)(uintptr_t)pa = (uint32_t)(pa * 0x9e3779b1U) ^ flip;
+		for (i = 0; i < avail_cnt; i++)
+			for (pa = MAX(avail[i].start, 0x4000); pa < avail[i].start + avail[i].size; pa += 4) {
+				if (*(volatile uint32_t *)(uintptr_t)pa == ((uint32_t)(pa * 0x9e3779b1U) ^ flip))
+					continue;
+				s = pa & ~(paddr_t)0x1fff;
+				for (j = 0; j < n && bad[j] != s; j++)
+					;
+				if (j == n && n < 16)
+					bad[n++] = s;
+				pa = (pa | PAGE_MASK) - 3;	/* on with the next page */
+			}
+	}
+	for (j = 0; j < n; j++) {
+		for (i = 0; i < avail_cnt; i++) {
+			s = avail[i].start;
+			e = s + avail[i].size;
+			if (bad[j] >= e || bad[j] + 0x2000 <= s)
+				continue;
+			avail[i].size = bad[j] > s ? bad[j] - s : 0;
+			if (bad[j] + 0x2000 >= e)
+				continue;
+			if (avail[i].size == 0) {
+				avail[i].start = bad[j] + 0x2000;
+				avail[i].size = e - avail[i].start;
+			} else if (avail_cnt < 12) {
+				for (p = avail_cnt++; p > i + 1; p--)
+					avail[p] = avail[p - 1];
+				avail[i + 1].start = bad[j] + 0x2000;
+				avail[i + 1].size = e - avail[i + 1].start;
+				i++;
+			}
+		}
+	}
+}
+"""),
+    ("#ifdef\tPTEGCOUNT\n\tpmap_pteg_cnt = PTEGCOUNT;\n", "\tpmap_leave_out_bad_memory();\n\n#ifdef\tPTEGCOUNT\n\tpmap_pteg_cnt = PTEGCOUNT;\n"),
+])
+# What it found, once there is a log to print it into.
+patch("/arch/powerpc/oea/oea_machdep.c", "mrs_bad_memory", [
+    ("void\noea_startup(const char *model)\n{\n", "paddr_t mrs_bad_memory[16];\n\nvoid\noea_startup(const char *model)\n{\n"),
+    ("\tprintf(\"avail memory = %s\\n\", pbuf);\n", "\tprintf(\"avail memory = %s\\n\", pbuf);\n\tfor (int k = 0; k < 16 && mrs_bad_memory[k] != 0; k++)\n\t\tprintf(\"bad memory at %#lx left out\\n\", (u_long)mrs_bad_memory[k]);\n"),
+])
+# Some packets come with one byte twice. 64 buffers: a picture can come faster than it is fetched.
+patch("/arch/macppc/dev/if_bm.c", "bmac_mend", [
+    ("#define BMAC_RXBUFS 16\n", "#define BMAC_RXBUFS 64\n"),
+    ("int\nbmac_rint(void *v)\n{\n", r"""/*
+ * The chip hands over some packets (4 % of a video stream) with one byte twice, anywhere in them; the length it
+ * tells is then one more. Where the length is not what the packet itself says, the byte without which the CRC
+ * fits is taken out. Returns the length with the CRC, 0 for a damaged packet.
+ */
+static int
+bmac_mend(uint8_t *p, int len)
+{
+	static uint32_t tab[256], before[BMAC_BUFLEN], mended, lost;
+	static uint8_t back[256];
+	uint32_t c, b;
+	int i, k, want = 0;
+
+	if (p[12] == 0x08 && p[13] == 0x00)
+		want = (p[16] << 8 | p[17]) + 18;
+	else if (p[12] == 0x86 && p[13] == 0xdd)
+		want = (p[18] << 8 | p[19]) + 58;
+	else if (p[12] == 0x08 && p[13] == 0x06)
+		want = 64;
+	if (want != 0 && len == (want < 64 ? 64 : want))
+		return len;
+
+	if (tab[1] == 0)
+		for (i = 0; i < 256; i++) {
+			for (c = i, k = 0; k < 8; k++)
+				c = c & 1 ? c >> 1 ^ 0xedb88320 : c >> 1;
+			tab[i] = c;
+			back[c >> 24] = i;
+		}
+	/* From the front, then from the back: they meet at the byte. */
+	for (c = 0xffffffff, i = 0; i < len; i++) {
+		before[i] = c;
+		c = tab[(c ^ p[i]) & 0xff] ^ c >> 8;
+	}
+	if (c == 0xdebb20e3)
+		return len;
+	for (b = 0xdebb20e3, i = len - 1; i >= 0 && before[i] != b; i--) {
+		k = back[b >> 24];
+		b = (b ^ tab[k]) << 8 | (k ^ p[i]);
+	}
+	if (i >= 0)
+		memmove(p + i, p + i + 1, len - i - 1);
+	k = i >= 0 ? ++mended : ++lost;
+	if (k == 1 || k == 1000 || k == 100000)
+		printf("bm0: packets with a byte twice: %u mended, %u lost\n", mended, lost);
+	return i >= 0 ? len - 1 : 0;
+}
+
+int
+bmac_rint(void *v)
+{
+"""),
+    ("\t\t/* XXX Sometimes bmac reads one extra byte. */\n\t\tif (datalen == ETHER_MAX_LEN + 1)\n\t\t\tdatalen--;\n",
+     "\t\tif (datalen > BMAC_BUFLEN - 2 || (datalen = bmac_mend(data, datalen)) == 0) {\n\t\t\tif_statinc(ifp, if_ierrors);\n\t\t\tgoto next;\n\t\t}\n"),
+    # The status first: the chip may fill the buffer as soon as the command is there.
+    ("next:\n\t\tDBDMA_BUILD_CMD(cmd, DBDMA_CMD_IN_LAST, 0, DBDMA_INT_ALWAYS,\n\t\t\tDBDMA_WAIT_NEVER, DBDMA_BRANCH_NEVER);\n\n\t\tcmd->d_status = 0;\n\t\tcmd->d_resid = 0;\n",
+     "next:\n\t\tcmd->d_status = 0;\n\t\tcmd->d_resid = 0;\n\t\t__asm volatile(\"eieio\" ::: \"memory\");\n\t\tDBDMA_BUILD_CMD(cmd, DBDMA_CMD_IN_LAST, 0, DBDMA_INT_ALWAYS,\n\t\t\tDBDMA_WAIT_NEVER, DBDMA_BRANCH_NEVER);\n"),
+])
+patch("/dev/pci/machfb.c", "MRS:", [
+    ("\tsc->ref_freq = mach64_ref_freq();\n",
+     "\tsc->ref_freq = mach64_ref_freq();\n"
+     "\t{\t/* MRS: the crystal the firmware knows of, in units of 10 kHz */\n"
+     "\t\tuint32_t refclk = 0;\n"
+     "\t\tif (prop_dictionary_get_uint32(device_properties(self), \"refclk\", &refclk) && refclk != 0)\n"
+     "\t\t\tsc->ref_freq = refclk * 10;\n"
+     "\t\taprint_normal_dev(sc->sc_dev, \"reference clock %d kHz (firmware %u)\\n\", sc->ref_freq, refclk * 10);\n"
+     "\t}\n"),
+    ("\tsc->sc_my_mode = &default_mode;\n",
+     "\taprint_normal_dev(sc->sc_dev, \"firmware %dx%d, driver would set %dx%d, %d kHz\\n\", width, height,\n"
+     "\t    default_mode.hdisplay, default_mode.vdisplay, default_mode.dot_clock);\n"
+     "\tif (width > 0 && height > 0) {\t/* a picture is up already */\n"
+     "\t\tdefault_mode.hdisplay = width;\n\t\tdefault_mode.vdisplay = height;\n\t}\n"
+     "\tsc->sc_my_mode = &default_mode;\n"),
+])
+# True colour for the client; the console stays at 8 bits, which its drawing is written for. The
+# display FIFO's timing is the firmware's, for four times the data. Big-endian: the upper half of the
+# aperture swaps the bytes of each pixel.
+patch("/dev/pci/machfb.c", "mach64_deep", [
+    # The drawing engine of the first iMac never got idle, and the machine stood still with it.
+    ("static inline void\nwait_for_fifo(struct mach64_softc *sc, uint8_t v)\n{\n\twhile ((regr(sc, FIFO_STAT) & 0xffff) > (0x8000 >> v))\n\t\tcontinue;\n",
+     r"""static bool mach64_stuck;
+
+static void
+mach64_wait(struct mach64_softc *sc, uint32_t reg, uint32_t mask, uint32_t max)
+{
+	int i;
+
+	for (i = 0; !mach64_stuck && (regr(sc, reg) & mask) > max; i++) {
+		if (i == 200000) {
+			mach64_stuck = true;
+			printf("machfb: drawing engine stuck: fifo %08x gui %08x\n",
+			    regr(sc, FIFO_STAT), regr(sc, GUI_STAT));
+		}
+		delay(1);
+	}
+}
+
+static inline void
+wait_for_fifo(struct mach64_softc *sc, uint8_t v)
+{
+	mach64_wait(sc, FIFO_STAT, 0xffff, 0x8000 >> v);
+"""),
+    ("\twhile ((regr(sc, GUI_STAT) & 1) != 0)\n\t\tcontinue;\n", "\tmach64_wait(sc, GUI_STAT, 1, 0);\n"),
+    ("\tint bits_per_pixel;\n", "\tint bits_per_pixel;\n\tint sc_deep;\n\tuint32_t sc_fw_gen, sc_fw_dsp, sc_fw_onoff, sc_fw_mem;\n\tuint32_t *sc_fb;\n"),
+    # Its text never showed either: the CPU draws it.
+    ("\twsfont_init();\n", r"""	if (_BYTE_ORDER == _BIG_ENDIAN) {
+		bus_space_handle_t fbh;
+
+		if (bus_space_map(sc->sc_memt, sc->sc_aperbase, sc->stride * sc->virt_y,
+		    BUS_SPACE_MAP_LINEAR, &fbh) == 0)
+			sc->sc_fb = bus_space_vaddr(sc->sc_memt, fbh);
+		aprint_normal_dev(sc->sc_dev, "text drawn by the %s\n", sc->sc_fb != NULL ? "CPU" : "chip");
+	}
+
+	wsfont_init();
+"""),
+    ("\tscr->scr_flags |= VCONS_LOADFONT;\n", r"""	scr->scr_flags |= VCONS_LOADFONT;
+	if (sc->sc_fb != NULL) {
+		scr->scr_flags |= VCONS_DONT_READ;
+		ri->ri_flg &= ~RI_FULLCLEAR;
+		ri->ri_bits = (void *)sc->sc_fb;
+	}
+"""),
+    ("\tri->ri_hw = scr;\n", "\tri->ri_hw = scr;\n\tif (sc->sc_fb != NULL)\n\t\treturn;\n"),
+    ("\tmach64_rectfill(sc, 0, 0, sc->virt_x, sc->virt_y, sc->sc_bg);\n", r"""	if (sc->sc_fb != NULL) {
+		volatile uint32_t *v = sc->sc_fb;
+		int i;
+
+		for (i = 0; i < sc->stride * sc->virt_y / 4; i++)
+			v[i] = (sc->sc_bg & 0xff) * 0x01010101U;
+		return;
+	}
+	mach64_rectfill(sc, 0, 0, sc->virt_x, sc->virt_y, sc->sc_bg);
+"""),
+    ("/*\n * wsdisplay_accessops\n */\n", r"""/* 32 bits per pixel are possible */
+static bool
+mach64_can_deep(struct mach64_softc *sc)
+{
+	return _BYTE_ORDER == _BIG_ENDIAN && sc->has_dsp && sc->bits_per_pixel == 8 &&
+	    sc->sc_apersize >= 0x1000000 &&
+	    sc->stride * 4 * sc->virt_y <= sc->memsize * 1024;
+}
+
+static void
+mach64_deep(struct mach64_softc *sc, int on)
+{
+	uint32_t prec, xclks, y, off, fon, dsp, onoff;
+	int i;
+
+	if (on == sc->sc_deep || !mach64_can_deep(sc))
+		return;
+	if (!on) {
+		regw(sc, CRTC_GEN_CNTL, sc->sc_fw_gen);
+		regw(sc, DSP_ON_OFF, sc->sc_fw_onoff);
+		regw(sc, DSP_CONFIG, sc->sc_fw_dsp);
+		regw(sc, MEM_CNTL, sc->sc_fw_mem);
+		sc->sc_deep = 0;
+		return;
+	}
+	sc->sc_fw_gen = regr(sc, CRTC_GEN_CNTL);
+	sc->sc_fw_dsp = regr(sc, DSP_CONFIG);
+	sc->sc_fw_onoff = regr(sc, DSP_ON_OFF);
+	sc->sc_fw_mem = regr(sc, MEM_CNTL);
+	/* memory clocks per 64 bits shown, in 1/2048 */
+	xclks = ((sc->sc_fw_dsp & DSP_XCLKS_PER_QW) << __SHIFTOUT(sc->sc_fw_dsp, DSP_PRECISION)) / 4;
+	if (xclks == 0 || (sc->sc_fw_gen & CRTC_PIX_WIDTH) != CRTC_PIX_WIDTH_8BPP) {
+		aprint_error_dev(sc->sc_dev, "no true colour: gen %08x dsp %08x %08x\n",
+		    sc->sc_fw_gen, sc->sc_fw_dsp, sc->sc_fw_onoff);
+		return;
+	}
+	/* as mach64_set_dsp(), for a FIFO of 32 */
+	for (prec = 0, y = (xclks * 32) >> 11; y != 0; y >>= 1)
+		prec++;
+	prec = prec > 5 ? prec - 5 : 0;
+	off = ((xclks * 31) >> 5) + (3 << 6);
+	fon = (3 * 8 + 2) << 6;
+	if (xclks >= 8 << 11)
+		fon = ((2 * 8 + 1) << 6) + (xclks >> 5);
+	if (fon >= off)
+		fon = off - (xclks >> 5);
+	dsp = __SHIFTIN(prec, DSP_PRECISION) | (sc->sc_fw_dsp & DSP_LOOP_LATENCY) |
+	    ((xclks >> prec) & DSP_XCLKS_PER_QW);
+	onoff = __SHIFTIN(fon >> prec, DSP_ON) | __SHIFTIN(uimin(off >> prec, 0x7ff), DSP_OFF);
+
+	for (i = 0; i < 256; i++)
+		mach64_putpalreg(sc, i, i, i, i);
+	regw(sc, MEM_CNTL, (sc->sc_fw_mem & ~0x0c000000) | 0x08000000);
+	regw(sc, DSP_ON_OFF, onoff);
+	regw(sc, DSP_CONFIG, dsp);
+	regw(sc, CRTC_GEN_CNTL, (sc->sc_fw_gen & ~CRTC_PIX_WIDTH) | CRTC_PIX_WIDTH_32BPP);
+	sc->sc_deep = 1;
+	printf("%s: true colour: gen %08x mem %08x dsp %08x %08x -> %08x %08x\n",
+	    device_xname(sc->sc_dev), sc->sc_fw_gen, sc->sc_fw_mem, sc->sc_fw_dsp, sc->sc_fw_onoff, dsp, onoff);
+}
+
+/*
+ * wsdisplay_accessops
+ */
+"""),
+    ("\t\t\tsc->sc_mode = new_mode;\n", "\t\t\tsc->sc_mode = new_mode;\n\t\t\tmach64_deep(sc, new_mode == WSDISPLAYIO_MODE_DUMBFB);\n"
+     "\t\t\tif (sc->sc_fb != NULL && ms != NULL) {\n\t\t\t\tif (new_mode == WSDISPLAYIO_MODE_EMUL)\n\t\t\t\t\tSCREEN_ENABLE_DRAWING(ms);\n"
+     "\t\t\t\telse\n\t\t\t\t\tSCREEN_DISABLE_DRAWING(ms);\n\t\t\t}\n"),
+    ("\t\treturn wsdisplayio_get_fbinfo(&ms->scr_ri, fbi);\n", r"""		int error = wsdisplayio_get_fbinfo(&ms->scr_ri, fbi);
+
+		if (error == 0 && mach64_can_deep(sc)) {
+			fbi->fbi_bitsperpixel = 32;
+			fbi->fbi_stride = sc->stride * 4;
+			fbi->fbi_fbsize = fbi->fbi_stride * fbi->fbi_height;
+			fbi->fbi_pixeltype = WSFB_RGB;
+			fbi->fbi_subtype.fbi_rgbmasks.red_offset = 16;
+			fbi->fbi_subtype.fbi_rgbmasks.red_size = 8;
+			fbi->fbi_subtype.fbi_rgbmasks.green_offset = 8;
+			fbi->fbi_subtype.fbi_rgbmasks.green_size = 8;
+			fbi->fbi_subtype.fbi_rgbmasks.blue_offset = 0;
+			fbi->fbi_subtype.fbi_rgbmasks.blue_size = 8;
+			fbi->fbi_subtype.fbi_rgbmasks.alpha_offset = 0;
+			fbi->fbi_subtype.fbi_rgbmasks.alpha_size = 0;
+		}
+		return error;
+"""),
+    ("\t\t\tpa = bus_space_mmap(sc->sc_memt, sc->sc_aperbase,\n", "\t\t\tpa = bus_space_mmap(sc->sc_memt, sc->sc_aperbase + (sc->sc_deep ? 0x800000 : 0),\n"),
+])
+# Its memory cacheable, for the client's video overlay: 32 bytes that leave the CPU's cache cross PCI as one burst,
+# anything else as single writes of 8. /dev/pci0 maps it that way at the address + 4 GB; hw.mach64_burst says so.
+patch("/dev/pci/pci_usrreq.c", "mach64_burst", [
+    ("\tint device, range;\n\n", r"""	int device, range;
+#ifdef __powerpc__	/* mach64_burst */
+	const bool burst = (offset & ((off_t)1 << 32)) != 0;
+
+	offset &= 0xffffffff;
+#endif
+
+"""),
+    ("\treturn bus_space_mmap(sc->sc_memt, offset, 0, prot, flags);\n", r"""#ifdef __powerpc__
+	if (burst) {	/* only where pci.c lets writes be combined */
+		if ((flags & BUS_SPACE_MAP_PREFETCHABLE) == 0)
+			return -1;
+		flags = BUS_SPACE_MAP_LINEAR | BUS_SPACE_MAP_CACHEABLE;
+	}
+#endif
+	return bus_space_mmap(sc->sc_memt, offset, 0, prot, flags);
+"""),
+])
+patch("/dev/pci/machfb.c", "mach64_burst", [
+    ("/* 32 bits per pixel are possible */\n", r"""#ifdef __powerpc__
+SYSCTL_SETUP(sysctl_mach64_burst, "sysctl hw.mach64_burst")
+{
+	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT | CTLFLAG_IMMEDIATE, CTLTYPE_INT, "mach64_burst",
+	    SYSCTL_DESCR("/dev/pci maps mach64 memory cacheable at + 4 GB"), NULL, 1, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
+}
+#endif
+
+/* 32 bits per pixel are possible */
+"""),
+    ("#include <sys/systm.h>\n", "#include <sys/systm.h>\n#include <sys/sysctl.h>\n"),
+])
+# Where memory the client locked lies, for the card to fetch pictures from (client/native/rage.c).
+patch("/dev/pci/machfb.c", "mach64_phys", [
+    ("#include <sys/sysctl.h>\n", "#include <sys/sysctl.h>\n#include <sys/proc.h>\n#include <sys/kauth.h>\n#include <uvm/uvm_extern.h>\n"),
+    ("SYSCTL_SETUP(sysctl_mach64_burst,", r"""/* The physical address of a page of the caller's. */
+static int
+mach64_phys(SYSCTLFN_ARGS)
+{
+	uint32_t v;
+	paddr_t pa;
+	int error;
+
+	if (newp == NULL || newlen != sizeof(v) || oldp == NULL || *oldlenp < sizeof(v))
+		return EINVAL;
+	if ((error = kauth_authorize_generic(l->l_cred, KAUTH_GENERIC_ISSUSER, NULL)) != 0 ||
+	    (error = sysctl_copyin(l, newp, &v, sizeof(v))) != 0)
+		return error;
+	if (!pmap_extract(vm_map_pmap(&l->l_proc->p_vmspace->vm_map), trunc_page(v), &pa))
+		return EFAULT;
+	v = pa;
+	*oldlenp = sizeof(v);
+	return sysctl_copyout(l, &v, oldp, sizeof(v));
+}
+
+SYSCTL_SETUP(sysctl_mach64_burst,"""),
+    ("NULL, 1, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);\n", r"""NULL, 1, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
+	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT | CTLFLAG_READWRITE, CTLTYPE_INT, "mach64_phys",
+	    SYSCTL_DESCR("Physical address of the page given"), mach64_phys, 0, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
+"""),
+])
+PY
 # MCFG off on NVIDIA chipsets (x86): the MacBook7,1 (MCP89) hangs in acpimcfg_map_bus()'s
 # extended-config probe after 00:0a.0 (ECAM decodes, the chipset's devices have no extended
 # space, and one read never completes). On an NVIDIA host bridge, or when ECAM doesn't return the
@@ -231,6 +678,15 @@ patch(d + "/arch/x86/isa/clock.c", "MRS: no diagnostic byte", [
      "\t/* MRS: no diagnostic byte (Apple) reads 0xff */\n"
      "\tif ((s = mc146818_read(NULL, NVRAM_DIAG)) != 0 && s != 0xff) { /* XXX softc */\n"),
 ])
+# A hub without its own power supply has 100 mA for each port, and sticks and keyboards ask for up to 500 while
+# they need far less. NetBSD refused them; now it says so and tries.
+patch(d + "/dev/usb/usb_subr.c", "MRS: over the budget", [
+    ("\t\t\tprintf(\"%s: device addr %d (config %d) exceeds power \"\n",
+     "\t\t\t/* MRS: over the budget, tried all the same */\n"
+     "\t\t\tprintf(\"%s: device addr %d (config %d) exceeds power \"\n"),
+    ("\t\t\t       power, dev->ud_powersrc->up_power);\n\t\terr = USBD_NO_POWER;\n\t\tgoto bad;\n",
+     "\t\t\t       power, dev->ud_powersrc->up_power);\n"),
+])
 # Restart noise. umass_detach marks the stick dying and aborts its pipes before detaching the
 # disk under it, so on an orderly shutdown the disk's last cache flush fails ("generic HBA error",
 # "cache synchronization failed"). With DETACH_SHUTDOWN the stick is still there: detach the disk
@@ -372,6 +828,58 @@ patch(d + "/arch/x86/x86/cpu.c", "MRS: PAT on every CPU", [
      "\tcpu_init_msrs(ci, true);\n\n\tcpu_probe(ci);\n"
      "\tpat_init(ci);\t/* MRS: PAT on every CPU (see kernel/build.sh) */\n"),
 ])
+# Deep idle. NetBSD only ever idles in C1: the timing of a sleep, which picks the next state, is
+# compiled out because the ACPI timer is slow to read, and C1 is the cap at build time anyway. The
+# 11-inch Air drew 7.6 W with the lid closed, no C3 or deeper at all. Time it with the TSC, enter
+# the state the firmware names (the MWAIT hint in _CST), and leave out the bus master registers,
+# which MWAIT on these CPUs does not need. Only where the TSC and the local APIC timer run on in
+# deep sleep (not on Core 2 and older): everything else stays in C1 as before.
+# hw.acpi.cpu.deepidle=0 turns it off.
+patch(d + "/arch/x86/acpi/acpi_cpu_md.c", "MRS: deep idle", [
+    ("acpicpu_md_cstate_enter(int method, int state)\n",
+     "acpicpu_md_cstate_enter(int method, int hint)\t/* MRS: deep idle (kernel/build.sh) */\n"),
+    ("\t\tx86_mwait((state - 1) << 4, 0);\n", "\t\tx86_mwait(hint, 0);\n"),
+])
+patch(d + "/dev/acpi/acpi_cpu_cstate.c", "MRS: deep idle", [
+    ("static int cs_state_max = ACPI_STATE_C1;\n",
+     "static int cs_state_max = ACPI_STATE_C3;\n"),
+    ("extern struct acpicpu_softc **acpicpu_sc;\n", "extern struct acpicpu_softc **acpicpu_sc;\n"
+     "bool acpicpu_deepidle = true;\t\t/* MRS: deep idle (kernel/build.sh) */\n"),
+    ("\t\tstate.cs_method = ACPICPU_C_STATE_FFH;\n",
+     "\t\tstate.cs_method = ACPICPU_C_STATE_FFH;\n\t\tstate.cs_addr = reg->reg_addr;\n"),
+    ("\tstate = acpicpu_cstate_latency(sc);\n\tmutex_exit(&sc->sc_mtx);\n",
+     "\tstate = acpicpu_cstate_latency(sc);\n\tmutex_exit(&sc->sc_mtx);\n\n"
+     "\tif (state != ACPI_STATE_C1) {\n"
+     "\t\tif (!acpicpu_deepidle || (sc->sc_flags &\n"
+     "\t\t    (ACPICPU_FLAG_C_APIC | ACPICPU_FLAG_C_TSC)) != 0)\n"
+     "\t\t\tstate = ACPI_STATE_C1;\n"
+     "\t\telse if (sc->sc_cstate[state].cs_method == ACPICPU_C_STATE_FFH) {\n"
+     "\t\t\tacpicpu_cstate_idle_enter(sc, state);\n\t\t\treturn;\n\t\t}\n\t}\n"),
+    ("\tstruct acpicpu_cstate *cs = &sc->sc_cstate[state];\n\tuint32_t val;\n",
+     "\tstruct acpicpu_cstate *cs = &sc->sc_cstate[state];\n\tuint32_t val;\n"
+     "\tuint64_t start = cpu_counter(), us;\n"
+     "\tint hint = cs->cs_method == ACPICPU_C_STATE_FFH ? cs->cs_addr & 0xff : 0;\n\n"
+     "\tif (hint == 0)\n\t\thint = (state - 1) << 4;\n"),
+    ("\t\tacpicpu_md_cstate_enter(cs->cs_method, state);\n",
+     "\t\tacpicpu_md_cstate_enter(cs->cs_method, hint);\n"),
+    ("\tcs->cs_evcnt.ev_count++;\n",
+     "\tcs->cs_evcnt.ev_count++;\n"
+     "\tus = (cpu_counter() - start) / MAX(1, cpu_frequency(curcpu()) / 1000000);\n"
+     "\tsc->sc_cstate_sleep = MIN(us, 1000000);\n"),
+    ("#include <machine/acpi_machdep.h>\n",
+     "#include <machine/acpi_machdep.h>\n#include <machine/cpu_counter.h>\n"),
+])
+patch(d + "/dev/acpi/acpi_cpu.c", "acpicpu_deepidle", [
+    ("\t    CTLFLAG_READWRITE, CTLTYPE_BOOL, \"dynamic\",\n",
+     "\t    CTLFLAG_READWRITE, CTLTYPE_BOOL, \"deepidle\",\n"
+     "\t    SYSCTL_DESCR(\"idle deeper than C1\"), NULL, 0,\n"
+     "\t    &acpicpu_deepidle, 0, CTL_CREATE, CTL_EOL);\n\n"
+     "\tif (err != 0)\n\t\tgoto fail;\n\n"
+     "\terr = sysctl_createv(clog, 0, &node, NULL,\n"
+     "\t    CTLFLAG_READWRITE, CTLTYPE_BOOL, \"dynamic\",\n"),
+    ("static bool\t\t  acpicpu_dynamic = true;\n",
+     "static bool\t\t  acpicpu_dynamic = true;\nextern bool\t\t  acpicpu_deepidle;\t/* MRS: deep idle */\n"),
+])
 # The boot watchdog (kernel/mrs_bootwdog.c): armed once the boot CPU's local APIC is on.
 patch(d + "/arch/x86/x86/cpu.c", "mrs_bootwdog_arm", [
     ("\t\t\tlapic_enable();\n\t\t\tlapic_set_lvt();\n",
@@ -473,6 +981,140 @@ patch(d + "/kern/init_main.c", "devices finalized", [
      "\tmrs_kmark(\"kernel: config_finalize (wait for devices)\");\n\tconfig_finalize();\n"
      "\tmrs_kmark(\"kernel: devices finalized\");\n\n\tsysctl_finalize();\n"),
 ])
+# ROOT_ON kernels (MRS_STICK_ROOT): the root is a USB stick, whichever disk it is found as, and
+# someone is in front of the screen. So no "root device:" question: it says what is missing, and goes
+# on by itself once the stick is there. A disk without our root is passed over until it is unplugged.
+MRS_STICK = """#ifdef MRS_STICK_ROOT
+static uint32_t mrs_refused;	/* disks that are no stick of ours */
+static bool mrs_told;
+
+void mrs_page(const char *);
+void mrs_stick_refuse(void);
+void mrs_stick_mounted(void);
+
+/* A clean page: whatever warned before has gone to the log. */
+void
+mrs_page(const char *what)
+{
+	if ((boothowto & AB_SILENT) != 0)
+		printf_nostamp("\\f\\n   MacRemoteScreen\\n\\n%s", what);
+}
+
+/* The root did not mount. A stick that was just plugged in gets another chance. */
+void
+mrs_stick_refuse(void)
+{
+	static int last = -1, tries;
+	const int unit = device_unit(root_device);
+
+	if (unit != last) {
+		last = unit;
+		tries = 0;
+	}
+	if (++tries < 3)
+		kpause("mrsstick", false, hz, NULL);
+	else {
+		tries = 0;
+		mrs_refused |= 1U << (unit & 31);
+	}
+	root_device = NULL;
+}
+
+void
+mrs_stick_mounted(void)
+{
+	printf_nostamp("\\n   Found the USB stick, starting from it.\\n\\n");
+}
+
+static void
+mrs_stick_root(void)
+{
+	const int maj = devsw_name2blk("sd", NULL, 0);
+	static bool page;
+	uint32_t shown = 0;
+	char name[8];
+	device_t dv;
+
+	if (!page)
+		mrs_page("   Looking for the USB stick...\\n");
+	page = true;
+	for (int n = 0;; n++) {
+		for (int unit = 0; unit < 32; unit++) {
+			snprintf(name, sizeof(name), "sd%d", unit);
+			dv = device_find_by_xname(name);
+			if (dv == NULL)
+				mrs_refused &= ~(1U << unit);
+			if (dv == NULL || (mrs_refused & (1U << unit)) != 0)
+				continue;
+			if (mrs_told)
+				printf_nostamp("   There is a disk, looking at it...\\n");
+			root_device = dv;
+			rootdev = MAKEDISKDEV(maj, unit, 0);
+			aprint_normal("root on %sa", name);
+			setroot_dump(dv, NULL);
+			return;
+		}
+		/* USB takes a few seconds to find everything. */
+		if (n == 16 && mrs_refused == 0 && !mrs_told) {
+			mrs_told = true;
+			printf_nostamp("\\n\\n   The USB stick is missing.\\n\\n"
+			    "   Plug in the stick that the Mac app has written. It goes on by itself.\\n"
+			    "   If it is plugged in, try the other port, without a hub.\\n\\n");
+		} else if (n >= 16 && mrs_refused != shown && mrs_refused != 0) {
+			mrs_told = true;
+			printf_nostamp("\\n\\n   The USB disk in this Mac is not a MacRemoteScreen stick.\\n\\n"
+			    "   Take it out and plug in the one that the Mac app has written,\\n"
+			    "   or write it again there (Settings, Other Macs). It goes on by itself.\\n\\n");
+		}
+		if (n >= 16)
+			shown = mrs_refused;
+		kpause("mrsstick", false, MAX(hz / 4, 1), NULL);
+	}
+}
+#endif
+
+"""
+patch(d + "/kern/kern_subr.c", "MRS_STICK_ROOT", [
+    ("void\nsetroot(device_t bootdv, int bootpartition)\n{\n",
+     MRS_STICK + "void\nsetroot(device_t bootdv, int bootpartition)\n{\n"),
+    ("\t/*\n\t * loop until a root device is specified\n\t */\n",
+     "#ifdef MRS_STICK_ROOT\n\tif (!md_is_root) {\n\t\tmrs_stick_root();\n\t\treturn;\n\t}\n#endif\n"
+     "\t/*\n\t * loop until a root device is specified\n\t */\n"),
+])
+patch(d + "/kern/init_main.c", "MRS_STICK_ROOT", [
+    ("\tconfig_finalize();\n",
+     "#ifdef MRS_STICK_ROOT\n\t{\n\t\textern void mrs_page(const char *);\n\n"
+     "\t\tmrs_page(\"   Looking at the hardware...\");\n\t}\n#endif\n\tconfig_finalize();\n"),
+    ("\t\tif (error) {\n\t\t\tprintf(\"cannot mount root, error = %d\\n\", error);\n",
+     "#ifdef MRS_STICK_ROOT\n\t\t{\n\t\t\textern void mrs_stick_refuse(void), mrs_stick_mounted(void);\n\n"
+     "\t\t\tif (error == 0)\n\t\t\t\tmrs_stick_mounted();\n\t\t\telse {\n"
+     "\t\t\t\taprint_normal(\"cannot mount root, error = %d\\n\", error);\n"
+     "\t\t\t\tmrs_stick_refuse();\n\t\t\t\tsetroot(NULL, 0);\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t}\n#endif\n"
+     "\t\tif (error) {\n\t\t\tprintf(\"cannot mount root, error = %d\\n\", error);\n"),
+])
+# Such a kernel, started by the Mac app's script as "netbsd" (macppc/mrsnet.fth), keeps the hardware's
+# list to the log: what is on the screen is for whoever plugs in the stick. "verbose-netbsd" shows it.
+patch(d + "/arch/powerpc/oea/ofwoea_machdep.c", "mrs_quiet", [
+    ("\t/* Get the timebase frequency from the firmware. */\n",
+     "\t/* mrs_quiet */\n\tif (strstr(bootpath, \"/mrsnet\") != NULL &&\n\t    strstr(bootpath, \"verbose-\") == NULL)\n"
+     "\t\tboothowto |= AB_SILENT;\n\n\t/* Get the timebase frequency from the firmware. */\n"),
+])
+patch(d + "/arch/powerpc/oea/ofw_autoconf.c", "aprint_normal(\"boot device: ", [
+    ("\tprintf(\"boot device: ", "\taprint_normal(\"boot device: "),
+])
+# The console takes no escape sequences from the kernel: a form feed clears it instead.
+patch(d + "/dev/wscons/wsemul_vt100.c", "MRS_STICK_ROOT", [
+    ("\tcase ASCII_LF:\n\tcase ASCII_VT:\n\tcase ASCII_FF:\n",
+     "\tcase ASCII_FF:\n#ifdef MRS_STICK_ROOT\n\t\tif (kernel) {\n\t\t\tvd->crow = vd->ccol = 0;\n"
+     "\t\t\tvd->flags &= ~VTFL_LASTCHAR;\n\t\t\twsemul_vt100_ed(vd, 2);\n\t\t\tbreak;\n\t\t}\n#endif\n"
+     "\t\t/* FALLTHROUGH */\n\tcase ASCII_LF:\n\tcase ASCII_VT:\n"),
+])
+patch(d + "/kern/kern_entropy.c", "aprint_normal(\"entropy: best effort", [
+    ("printf(\"entropy: best effort", "aprint_normal(\"entropy: best effort"),
+])
+patch(d + "/kern/vfs_mount.c", "aprint_normal(\"vfs_mountroot: can't open", [
+    ("printf(\"vfs_mountroot: can't open root device", "aprint_normal(\"vfs_mountroot: can't open root device"),
+])
 PY
 export DROP_LINES_FILE=/tmp/mrs-droplines
 : >"$DROP_LINES_FILE"
@@ -487,6 +1129,9 @@ for i in $(seq 1 60); do
     # At 100 Hz a sleep of 1 ms takes 10 to 20, longer than half a refresh: gffb has no interrupt for
     # that, so mrsd polls for the moment it can show the next picture.
     [ "$MACHINE" = macppc ] && printf 'options \tHZ=1000\n' >>"$CONFDIR/$CONF"
+    # STICKUP=1 (macppc, with CONF=MRSUP): a memory disk with one program, which rewrites the USB stick
+    # from the network (stickup/). For Macs that load their kernel over the network.
+    [ "${STICKUP:-0}" = 1 ] && printf 'options \tMEMORY_DISK_HOOKS\noptions \tMEMORY_DISK_IS_ROOT\noptions \tMEMORY_DISK_SERVER=0\noptions \tMEMORY_DISK_ROOT_SIZE=256\npseudo-device\tmd\n' >>"$CONFDIR/$CONF"
     # BWN_DEBUG=1: bwn's diagnostic sysctls (driver/bwn/docs/debugging.md)
     [ "${BWN_DEBUG:-0}" = 1 ] && printf 'options \tBWN_DEBUG\n' >>"$CONFDIR/$CONF"
     # amd64: no acpibat - its periodic status refresh panics on the MacBook Air
@@ -509,6 +1154,9 @@ for i in $(seq 1 60); do
         # every S3 abort ("Devices without power management support").
         #printf 'applesmc*\tat acpi?\nsmcpwr*\tat applesmcbus?\n' >>"$CONFDIR/$CONF"
     fi
+    # The root is a stick: ask for it, in black on white, instead of a "root device:" question.
+    [ -n "${ROOT_ON:-}" ] && printf 'options \tMRS_STICK_ROOT\n' >>"$CONFDIR/$CONF" && \
+        sed -i 's/WS_KERNEL_FG=WSCOL_GREEN/WS_KERNEL_FG=WSCOL_BLACK/' "$CONFDIR/$CONF"
     [ -n "${ROOT_ON:-}" ] && sed -i "s/^config[[:space:]]*netbsd[[:space:]]*root on ? type ?/config\t\tnetbsd\troot on ${ROOT_ON} type ffs/" "$CONFDIR/$CONF"
     rm -rf /tmp/cfgcheck
     ERR=$( ( cd "$SRC" && "$TOOLS/bin/nbconfig" -s "$SRC/sys" -b /tmp/cfgcheck "$CONFDIR/$CONF" ) 2>&1 || true )
@@ -526,15 +1174,36 @@ say "$CONF: $(grep -vc '^#\|^$' "$CONFDIR/$CONF") lines (GENERIC: $(grep -vc '^#
 
 rm -rf "$OBJ/sys/arch/$MACHINE/compile/$CONF"
 say "building the $CONF kernel"
+# macppc: nothing at 0x858000, where QEMU's OpenBIOS keeps its list of free memory: it dies in the next firmware
+# call once a variable there is no longer zero. So bss starts above it; the hole belongs to the section before,
+# which keeps the kernel one segment for the boot loader. (idempotent)
+if [ "$MACHINE" = macppc ]; then
+    python3 - "$SRC/sys/arch/powerpc/conf/kern.ldscript" <<'PY'
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+s = re.sub(r"\n[^\n]*(0x859000|mrs_hole)[^\n]*", "", s)
+for a, b in ("  _fbss = .;\n", "  mrs_hole = ABSOLUTE(0x859000 - ABSOLUTE(.));\n"), ("PROVIDE (___sbss_end = .);\n", "    . += mrs_hole;\n"):
+    assert s.count(a) == 1, "kern.ldscript changed"
+    s = s.replace(a, a + b)
+open(p, "w").write(s)
+PY
+fi
 ( cd "$SRC" && ./build.sh -j "$JOBS" -u -m "$MACHINE" -T "$TOOLS" -O "$OBJ" -V "ALL_KERNELS=$CONF" kernels ) 2>&1 | tail -${TAIL:-15}
 K=$(find "$OBJ" -type f -name netbsd -path "*/$CONF/*" -print -quit)
 [ -n "$K" ] || { echo "no kernel produced"; exit 1; }
 mkdir -p "$OUT"
+if [ "${STICKUP:-0}" = 1 ]; then
+    U=$(mktemp -d); mkdir -p "$U/root/sbin" "$U/root/dev"
+    "$TOOLS/bin/powerpc--netbsd-gcc" --sysroot="$OBJ/destdir.macppc" -Os -static -mcpu=750 -Wall -Wno-unused-parameter \
+        -o "$U/root/sbin/init" "$IN/image/netbsd/storm/stickup/init.c" -lz
+    "$TOOLS/bin/powerpc--netbsd-strip" "$U/root/sbin/init"; ls -l "$U/root/sbin/init"
+    "$TOOLS/bin/nbmakefs" -B be -t ffs -s 128k -o bsize=4096,fsize=512,density=65536,optimization=space "$U/md" "$U/root"
+    "$TOOLS/bin/powerpc--netbsd-mdsetimage" -v "$K" "$U/md"
+fi
 cp "$K" "$OUT/netbsd-$CONF"
 STRIP=$(ls "$TOOLS"/bin/*-strip | head -1)
-# QEMU's OpenBIOS keeps its free-memory list at 0x858000 and dies in the first firmware call that
-# allocates if the kernel has initialized data there (zeroed bss is fine). Apple's firmware is
-# other code, but such a kernel cannot be tested: make it smaller (mkconf.py).
+# Initialized data at 0x858000 crashes it too (see above). Apple's firmware is other code, but such a
+# kernel cannot be tested: make it smaller (mkconf.py).
 if [ "$MACHINE" = macppc ]; then
     python3 - "$K" <<'PY'
 import struct, sys

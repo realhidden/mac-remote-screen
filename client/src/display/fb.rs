@@ -36,6 +36,8 @@ pub struct FramebufferDisplay {
     flip: Option<super::flip::Flipper>,
     #[cfg(has_avcodec)]
     nv: Option<super::nv::Nv>,
+    #[cfg(has_avcodec)]
+    direct: Option<super::direct::Direct>,
     /// Previous frame, kept only to find what changed.
     ///
     /// This is the cost side of the win. At 1366x768x4 that is 4.2 MB of
@@ -152,6 +154,8 @@ impl FramebufferDisplay {
                 flip: None,
                 #[cfg(has_avcodec)]
                 nv: None,
+                #[cfg(has_avcodec)]
+                direct: None,
                 prev: Vec::new(),
                 prev_dims: (0, 0),
                 scaled: Vec::new(),
@@ -162,6 +166,12 @@ impl FramebufferDisplay {
             #[cfg(has_avcodec)]
             if indexed {
                 display.true_colour();
+            } else if display.pixel_format.native_xrgb() && !crate::decoder::avcodec::altivec() {
+                let (w, h, used) = (display.width, display.height, extended.fb_offset as usize % (1 << 23) + size);
+                let direct = in_driver(|| super::direct::Direct::new(w, h, used));
+                log::info!("[MRS 22] pictures go straight to {}, {}x{h}", direct.path(), direct.w);
+                display.width = direct.w;
+                display.direct = Some(direct);
             }
             return Ok(display);
         }
@@ -214,6 +224,8 @@ impl FramebufferDisplay {
             flip: None,
             #[cfg(has_avcodec)]
             nv: None,
+            #[cfg(has_avcodec)]
+            direct: None,
             prev: Vec::new(),
             prev_dims: (0, 0),
             scaled: Vec::new(),
@@ -309,6 +321,10 @@ impl FramebufferDisplay {
             }
         }
         self.settle();
+        #[cfg(has_avcodec)]
+        if let Some(direct) = self.direct.as_mut() {
+            in_driver(|| direct.covered());
+        }
         let back = self.back;
 
         unsafe {
@@ -356,6 +372,11 @@ impl FramebufferDisplay {
                     let dst = ptr.add(base + y * stride);
                     if direct {
                         copy_to_fb(src.as_ptr(), dst, row_bytes);
+                    } else if self.pixel_format.native_xrgb() {
+                        for (x, p) in src.chunks_exact(4).enumerate() {
+                            let v = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+                            dst.cast::<u32>().add(x).write_volatile(v);
+                        }
                     } else {
                         let bpp = self.pixel_format.bytes();
                         for x in 0..width {
@@ -433,7 +454,10 @@ impl Drop for FramebufferDisplay {
         #[cfg(all(target_os = "netbsd", any(target_arch = "x86_64", target_arch = "x86")))]
         in_driver(|| drop(self.flip.take()));
         #[cfg(has_avcodec)]
-        in_driver(super::nv::off);
+        in_driver(|| {
+            super::nv::off();
+            super::direct::off();
+        });
         #[cfg(target_os = "netbsd")]
         {
             let mut mode = WSDISPLAYIO_MODE_EMUL;
@@ -459,6 +483,15 @@ impl Display for FramebufferDisplay {
     #[cfg(has_avcodec)]
     fn present_picture(&mut self, p: &crate::decoder::Picture, layer: Option<(&[u8], usize)>) -> Result<(), DisplayError> {
         let t0 = std::time::Instant::now();
+        if let Some(direct) = self.direct.as_mut() {
+            let (ptr, stride) = (unsafe { self.pages[0].add(self.base_offset) }, self.page_stride);
+            let rows = in_driver(|| direct.show(p, layer, ptr, stride));
+            self.prev_dims = (0, 0); // the next frame of pixels covers all of it
+            let ns = t0.elapsed().as_nanos() as u64;
+            PROFILE_ROW_BYTES.store(p.w as u64 * 4, std::sync::atomic::Ordering::Relaxed);
+            profile::record(ns, ns, rows, p.h);
+            return Ok(());
+        }
         let Some(nv) = self.nv.as_mut() else { return Err(DisplayError::Unavailable("no video overlay".into())) };
         let bytes = in_driver(|| nv.show(p));
         let ns = t0.elapsed().as_nanos() as u64;
@@ -610,6 +643,13 @@ impl PixelFormat {
             le_words: false,
             indexed: true,
         }
+    }
+
+    /// 32-bit words X R G B in the byte order of a big-endian CPU: machfb.
+    fn native_xrgb(self) -> bool {
+        cfg!(target_endian = "big") && !self.indexed && !self.le_words
+            && (self.red_offset, self.green_offset, self.blue_offset) == (16, 8, 0)
+            && (self.red_size, self.green_size, self.blue_size) == (8, 8, 8)
     }
 
     fn bytes(self) -> usize {
@@ -886,7 +926,10 @@ extern "C" fn exit_cleanup(_sig: i32) {
     #[cfg(all(target_os = "netbsd", any(target_arch = "x86_64", target_arch = "x86")))]
     super::flip::restore();
     #[cfg(has_avcodec)]
-    super::nv::off();
+    {
+        super::nv::off();
+        super::direct::off();
+    }
     #[cfg(target_os = "netbsd")]
     {
         let fd = EXIT_FD.load(Relaxed);

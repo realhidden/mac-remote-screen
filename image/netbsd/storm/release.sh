@@ -13,7 +13,8 @@ ARCH=macppc STEPS=mrsd,image,fetch ./build.sh
 ./build-x86.sh
 # For Macs started over the network: loader, kernels and roots.
 ( cd ../../..; . image/netbsd/storm/host.sh
-  rsync -az "$AT$J/image/netboot.efi" "$AT$J/image/netbsd.xz" "$AT$J/image/netbsd32.xz" "$AT$J/image/netroot.xz" "$AT$J/image/netroot32.xz" image/netbsd/storm/$O/ )
+  rsync -az "$AT$J/image/netboot.efi" "$AT$J/image/netbsd.xz" "$AT$J/image/netbsd32.xz" "$AT$J/image/netroot.xz" "$AT$J/image/netroot32.xz" \
+    "$AT$J/image/ofwboot.xcf" "$AT$J/image/netbsd-g3.gz" image/netbsd/storm/$O/ )
 python3 merge-multi.py $O/mrs-netbsd-macppc.img $O/mrs-netbsd-x86-apm.img $O/MacRemoteScreen-stick.img
 python3 release-check.py $O/MacRemoteScreen-stick.img
 stat -f %z $O/MacRemoteScreen-stick.img 2>/dev/null >$O/MacRemoteScreen-stick.img.size || stat -c %s $O/MacRemoteScreen-stick.img >$O/MacRemoteScreen-stick.img.size

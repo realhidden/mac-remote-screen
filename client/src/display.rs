@@ -10,6 +10,8 @@ pub mod fb;
 #[cfg(all(target_os = "netbsd", any(target_arch = "x86_64", target_arch = "x86")))]
 pub mod flip;
 #[cfg(has_avcodec)]
+pub mod direct;
+#[cfg(has_avcodec)]
 pub mod nv;
 pub mod hotkey;
 pub mod hud;

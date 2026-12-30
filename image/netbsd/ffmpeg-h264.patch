@@ -10,8 +10,14 @@ libavcodec's H.264 decoder on a PowerPC 7450 (iMac G4), 1024x768:
 - The skipped macroblocks after one that did not move are done all at once while ff_mrs_run says that the
   frame buffer still holds them (ff_mrs_skip_run). A still desktop: 6.2 -> 4.6 ms a picture.
 - Whole-pixel copies between aligned rows go without a permutation.
+- Those after one that moved by whole pixels move with it, if the median rule says so: they are copied together, up to four
+  at a time (ff_mrs_block, ff_mrs_moved; 14% on scrolling text).
 - The coefficients of four blocks are read by one function that keeps the bits in a register (mrs_four),
   from 2 KB of tables: libavcodec's take 36 KB, more than the first-level cache (2% on film).
+- On a 750 the motion source is fetched one line per block of coefficients read (ff_mrs_ahead): it has one miss
+  under way at a time, so fetches in a row cost 60-130 cycles each, spread out 17-20. Intra blocks go on fetching
+  where the last vector pointed.
+- ff_mrs_room: enough readable bytes follow the packet, so it is decoded where it lies instead of from a copy.
 
 diff -ru a/libavcodec/h264_cavlc.c b/libavcodec/h264_cavlc.c
 --- a/libavcodec/h264_cavlc.c
@@ -61,7 +67,7 @@ diff -ru a/libavcodec/h264_cavlc.c b/libavcodec/h264_cavlc.c
  }
  
  static inline int get_level_prefix(GetBitContext *gb){
-@@ -591,6 +622,184 @@
+@@ -591,6 +622,185 @@
      return 0;
  }
  
@@ -113,6 +119,7 @@ diff -ru a/libavcodec/h264_cavlc.c b/libavcodec/h264_cavlc.c
 +        const int around = pred_non_zero_count(h, sl, n);
 +        int len, sym, total_coeff, trailing_ones, zeros_left, i;
 +
++        ff_mrs_ahead();
 +        NEED(16);
 +        if (around < 8) {
 +            const int zeros = ff_clz(w | 0x8000);
@@ -246,7 +253,7 @@ diff -ru a/libavcodec/h264_cavlc.c b/libavcodec/h264_cavlc.c
  static av_always_inline
  int decode_luma_residual(const H264Context *h, H264SliceContext *sl,
                           GetBitContext *gb, const uint8_t *scan,
-@@ -612,7 +821,11 @@
+@@ -612,7 +822,11 @@
  
          if(cbp&15){
              for(i8x8=0; i8x8<4; i8x8++){
@@ -259,7 +266,7 @@ diff -ru a/libavcodec/h264_cavlc.c b/libavcodec/h264_cavlc.c
                      const int index= i4x4 + 4*i8x8 + p*16;
                      if( decode_residual(h, sl, gb, sl->mb + (16*index << pixel_shift),
                          index, scan + 1, h->ps.pps->dequant4_coeff[p][qscale], 15) < 0 ){
-@@ -643,6 +856,12 @@
+@@ -643,6 +857,12 @@
                      nnz = &sl->non_zero_count_cache[scan8[4 * i8x8 + p * 16]];
                      nnz[0] += nnz[1] + nnz[8] + nnz[9];
                      new_cbp |= !!nnz[0] << i8x8;
@@ -272,7 +279,7 @@ diff -ru a/libavcodec/h264_cavlc.c b/libavcodec/h264_cavlc.c
                  }else{
                      for(i4x4=0; i4x4<4; i4x4++){
                          const int index= i4x4 + 4*i8x8 + p*16;
-@@ -1125,7 +1344,11 @@
+@@ -1125,7 +1345,11 @@
                      const uint32_t *qmul = h->ps.pps->dequant4_coeff[chroma_idx+1+(IS_INTRA( mb_type ) ? 0:3)][sl->chroma_qp[chroma_idx]];
                      int16_t *mb = sl->mb + (16*(16 + 16*chroma_idx) << pixel_shift);
                      for (i8x8 = 0; i8x8<num_c8x8; i8x8++) {
@@ -288,7 +295,7 @@ diff -ru a/libavcodec/h264_cavlc.c b/libavcodec/h264_cavlc.c
 diff -ru a/libavcodec/h264_mb.c b/libavcodec/h264_mb.c
 --- a/libavcodec/h264_mb.c
 +++ b/libavcodec/h264_mb.c
-@@ -37,6 +37,30 @@
+@@ -37,6 +37,33 @@
  #include "rectangle.h"
  #include "threadframe.h"
  
@@ -300,6 +307,9 @@ diff -ru a/libavcodec/h264_mb.c b/libavcodec/h264_mb.c
 +int (*ff_mrs_keep)(const H264Context *h, const H264SliceContext *sl);
 +/* MRS: of the n macroblocks after this one, skipped in place, how many the frame buffer still holds. */
 +int (*ff_mrs_run)(const H264Context *h, const H264SliceContext *sl, int n);
++/* MRS: n macroblocks from x on, skipped but moved, are done. */
++void (*ff_mrs_moved)(const H264Context *h, const H264SliceContext *sl, int x, int n, const uint8_t *y, const uint8_t *cb,
++                     const uint8_t *cr);
 +/* The cache lines are 32 bytes long. */
 +int ff_mrs_claim;
 +/* MRS: this macroblock is skipped and has not moved. */
@@ -319,7 +329,56 @@ diff -ru a/libavcodec/h264_mb.c b/libavcodec/h264_mb.c
  static inline int get_lowest_part_list_y(H264SliceContext *sl,
                                           int n, int height, int y_offset, int list)
  {
-@@ -496,12 +520,16 @@
+@@ -481,10 +508,48 @@
+     }
+ }
+ 
++/* MRS: the same four macroblocks ahead for the G3, see ff_mrs_ahead(). mx, my: where this one's luma comes from. */
++static av_always_inline void mrs_fetch(const H264SliceContext *sl, uint8_t *const *src, int mx, int my)
++{
++#if MRS_AHEAD
++    const ptrdiff_t ls = sl->linesize, other = src[2] - src[1];
++    const uint8_t *y = src[0] + mx + 64 + (my + (sl->mb_x & 3) * 4) * ls;
++    const uint8_t *c = src[1] + (mx >> 1) + 64 + ((my >> 1) + (sl->mb_x & 7)) * sl->uvlinesize;
++    const uint8_t **l = mrs_g3_lines;
++
++    while (*mrs_g3_line)
++        ff_mrs_ahead();
++    for (int i = 0; i < 4; i++, y += ls) {
++        *l++ = y;
++        *l++ = y + 32;
++    }
++    l[0] = c;
++    l[1] = c + 32;
++    l[2] = c + other;
++    l[3] = c + other + 32;
++    mrs_g3_line = mrs_g3_lines;
++#endif
++}
++
++/* MRS: the last vector, for the macroblocks without one: those after them may well move like those before. */
++static int16_t mrs_last[2];
++
++static av_always_inline void mrs_fetch_intra(const H264SliceContext *sl)
++{
++    if (MRS_AHEAD && sl->slice_type_nos == AV_PICTURE_TYPE_P && sl->ref_count[0] && sl->ref_list[0][0].data[0])
++        mrs_fetch(sl, sl->ref_list[0][0].data, 16 * sl->mb_x + mrs_last[0], 16 * sl->mb_y + mrs_last[1]);
++}
++
+ static av_always_inline void prefetch_motion(const H264Context *h, H264SliceContext *sl,
+                                              int list, int pixel_shift,
+                                              int chroma_idc)
+ {
++    if (MRS_AHEAD && ff_mrs_claim && !pixel_shift && chroma_idc == 1 && !list && sl->ref_cache[0][scan8[0]] == 0) {
++        mrs_last[0] = (sl->mv_cache[0][scan8[0]][0] >> 2) + 8;
++        mrs_last[1] =  sl->mv_cache[0][scan8[0]][1] >> 2;
++        mrs_fetch(sl, sl->ref_list[0][0].data, 16 * sl->mb_x + mrs_last[0], 16 * sl->mb_y + mrs_last[1]);
++        return;
++    }
+     /* fetch pixels for estimated mv 4 macroblocks ahead
+      * optimized for 64byte cache lines */
+     const int refn = sl->ref_cache[list][scan8[0]];
+@@ -496,12 +561,16 @@
                          (my + (sl->mb_x & 3) * 4) * sl->mb_linesize +
                          (64 << pixel_shift);
          h->vdsp.prefetch(src[0] + off, sl->linesize, 4);
@@ -336,28 +395,48 @@ diff -ru a/libavcodec/h264_mb.c b/libavcodec/h264_mb.c
          }
      }
  }
-@@ -815,4 +843,49 @@
+@@ -815,4 +884,188 @@
          hl_decode_mb_simple_16(h, sl);
      } else
          hl_decode_mb_simple_8(h, sl);
 +    ff_mrs_still = 0;
 +}
 +
-+static av_always_inline void mrs_zeros(void *v, int n)
++static av_always_inline void mrs_words(void *to, uint32_t v, int n)
 +{
-+    uint8_t *p = v, *e = p + n;
++    uint8_t *p = to, *e = p + n;
 +#if ARCH_PPC
 +    if (ff_mrs_claim) {
 +        for (; p < e && ((uintptr_t)p & 31); p += 4)
-+            AV_WN32A(p, 0);
-+        for (; e - p >= 32; p += 32)
++            AV_WN32A(p, v);
++        for (; e - p >= 32; p += 32) {
 +            __asm__ volatile("dcbz 0,%0" :: "r"(p) : "memory");
++            if (v)
++                for (int i = 0; i < 32; i += 4)
++                    AV_WN32A(p + i, v);
++        }
 +    }
 +#endif
 +    for (; p < e; p += 4) {
-+        AV_WN32A(p, 0);
++        AV_WN32A(p, v);
 +        __asm__ volatile("" ::: "memory");
 +    }
++}
++
++/* MRS: the next n macroblocks are skipped: what else there is to note about them. */
++static av_always_inline void mrs_skipped(const H264Context *h, H264SliceContext *sl, int n)
++{
++    const int xy = sl->mb_xy + 1;
++
++    for (int i = 0; i < n; i++) {
++        h->cur_pic.mb_type[xy + i] = MB_TYPE_16x16 | MB_TYPE_P0L0 | MB_TYPE_P1L0 | MB_TYPE_SKIP;
++        h->slice_table[xy + i]     = sl->slice_num;
++    }
++    memset(&h->cur_pic.qscale_table[xy], sl->qscale, n);
++    memset(&h->list_counts[xy], sl->list_count, n);
++    sl->mb_x        += n;
++    sl->mb_xy       += n;
++    sl->mb_skip_run -= n;
 +}
 +
 +/* MRS: after a skipped macroblock that did not move, the skipped ones to its right did not move either
@@ -372,19 +451,138 @@ diff -ru a/libavcodec/h264_mb.c b/libavcodec/h264_mb.c
 +    if (n <= 0 || !ff_mrs_run || h->picture_structure != PICT_FRAME || FRAME_MBAFF(h) || sl->is_complex ||
 +        mrs_y == xy - (x & 1) || mrs_c == xy - (x & 3) || (n = ff_mrs_run(h, sl, n)) <= 0)
 +        return;
-+    mrs_zeros(h->non_zero_count[xy], 48 * n);
++    mrs_words(h->non_zero_count[xy], 0, 48 * n);
 +    for (int i = 0; i < 4; i++)
-+        mrs_zeros(mv[i * h->b_stride], 16 * n);
-+    mrs_zeros(&h->cur_pic.ref_index[0][4 * xy], 4 * n);
-+    for (int i = 0; i < n; i++) {
-+        h->cur_pic.mb_type[xy + i] = MB_TYPE_16x16 | MB_TYPE_P0L0 | MB_TYPE_P1L0 | MB_TYPE_SKIP;
-+        h->slice_table[xy + i]     = sl->slice_num;
++        mrs_words(mv[i * h->b_stride], 0, 16 * n);
++    mrs_words(&h->cur_pic.ref_index[0][4 * xy], 0, 4 * n);
++    mrs_skipped(h, sl, n);
++}
++
++#if ARCH_PPC
++typedef double __attribute__((may_alias)) mrs_double;
++#endif
++
++/* MRS: 8 pixels. */
++static av_always_inline void mrs_copy8(uint8_t *d, const uint8_t *s)
++{
++    uint32_t a = AV_RN32(s), b = AV_RN32(s + 4);
++    AV_WN32A(d, a);
++    AV_WN32A(d + 4, b);
++}
++
++/* MRS: a cache line, d at its start; `next` is what will be read after it. */
++static av_always_inline void mrs_line(uint8_t *d, const uint8_t *s, const uint8_t *next, int doubles)
++{
++#if ARCH_PPC
++    __asm__ volatile("dcbt 0,%0; dcbz 0,%1" :: "r"(next), "r"(d) : "memory");
++    if (doubles) {
++        const mrs_double *f = (const mrs_double *)s;
++        mrs_double *t = (mrs_double *)d;
++        double a = f[0], b = f[1], c = f[2], e = f[3];
++        t[0] = a; t[1] = b; t[2] = c; t[3] = e;
++        return;
 +    }
-+    memset(&h->cur_pic.qscale_table[xy], sl->qscale, n);
-+    memset(&h->list_counts[xy], sl->list_count, n);
-+    sl->mb_x        += n;
-+    sl->mb_xy       += n;
-+    sl->mb_skip_run -= n;
++#endif
++    mrs_copy8(d, s);
++    mrs_copy8(d + 8, s + 8);
++    mrs_copy8(d + 16, s + 16);
++    mrs_copy8(d + 24, s + 24);
++}
++
++static av_always_inline void mrs_rows(uint8_t *d, const uint8_t *s, ptrdiff_t stride, int head, int lines, int tail, int rows, int doubles)
++{
++    const int at = 8 * head, end = at + 32 * lines;
++
++    do {
++        for (int i = 0; i < head; i++)
++            mrs_copy8(d + 8 * i, s + 8 * i);
++        if (lines == 2) {
++            mrs_line(d + at, s + at, s + at + 32, doubles);
++            mrs_line(d + at + 32, s + at + 32, s + stride, doubles);
++        } else if (lines)
++            mrs_line(d + at, s + at, s + stride, doubles);
++        for (int i = 0; i < tail; i++)
++            mrs_copy8(d + end + 8 * i, s + end + 8 * i);
++        d += stride;
++        s += stride;
++    } while (--rows);
++}
++
++/* MRS: w * rows pixels, w a multiple of 8 and at most 64; d is 8-byte aligned. */
++static void mrs_block(uint8_t *d, const uint8_t *s, ptrdiff_t stride, int w, int rows)
++{
++    int head = 0, lines = 0;
++
++    if (ff_mrs_claim && !(stride & 31)) {
++        head  = FFMIN(w, -(uintptr_t)d & 31) >> 3;
++        lines = (w - 8 * head) >> 5;
++    }
++    w = (w >> 3) - head - 4 * lines;
++    if (lines == 2 && !head && !w && !((uintptr_t)s & 7))
++        mrs_rows(d, s, stride, 0, 2, 0, rows, 1);
++    else if (lines == 2 && !head && !w)
++        mrs_rows(d, s, stride, 0, 2, 0, rows, 0);
++    else if (lines == 1 && !head && !w && !((uintptr_t)s & 7))
++        mrs_rows(d, s, stride, 0, 1, 0, rows, 1);
++    else
++        mrs_rows(d, s, stride, head, lines, w, rows, 0);
++}
++
++/* MRS: a better one, perhaps. */
++void (*ff_mrs_block)(uint8_t *d, const uint8_t *s, ptrdiff_t stride, int w, int rows) = mrs_block;
++
++/* MRS: after a skipped macroblock that moved by whole pixels, as when a page scrolls: the skipped ones to its right
++   move with it as long as those above them did (8.4.1.1, the median of two that are the same). Copied together. */
++void ff_mrs_moved_run(const H264Context *h, H264SliceContext *sl);
++void ff_mrs_moved_run(const H264Context *h, H264SliceContext *sl)
++{
++    const int x = sl->mb_x + 1, y = sl->mb_y, xy = sl->mb_xy + 1, top = xy - h->mb_stride, b_stride = h->b_stride;
++    int16_t (*mv)[2] = h->cur_pic.motion_val[0] + 4 * x + 4 * y * b_stride;
++    const int8_t *ref = h->cur_pic.ref_index[0];
++    const uint32_t v = AV_RN32A(mv[-1]);
++    const int mx = mv[-1][0], my = mv[-1][1], fx = 16 * x + (mx >> 2), fy = 16 * y + (my >> 2);
++    const int mw = mx & 7 ? 3 : 0, mh = my & 7 ? 3 : 0; /* what chroma reads beyond */
++    const ptrdiff_t ls = sl->linesize, cs = sl->uvlinesize;
++    int n = FFMIN3(sl->mb_skip_run, h->mb_width - x, sl->next_slice_idx - x - y * h->mb_width), k;
++
++    if (n <= 0 || !v || (mx | my) & 3 || !ff_mrs_moved || sl->deblocking_filter || sl->pwt.use_weight || sl->is_complex ||
++        sl->slice_type_nos != AV_PICTURE_TYPE_P || h->picture_structure != PICT_FRAME || FRAME_MBAFF(h) ||
++        h->pixel_shift || !CHROMA(h) || CHROMA422(h) || CHROMA444(h) || ref[4 * xy - 3] ||
++        fx < mw || fy < mh || fy + 16 + mh > 16 * h->mb_height)
++        return;
++    n = FFMIN(n, (16 * h->mb_width - mw - fx) >> 4);
++    for (k = 0; k < n; k++)
++        if (h->slice_table[top + k] != sl->slice_num || !USES_LIST(h->cur_pic.mb_type[top + k], 0) ||
++            ref[4 * (top + k) + 2] || AV_RN32A(mv[4 * k - b_stride]) != v)
++            break;
++    if ((n = k) <= 0)
++        return;
++    mrs_words(h->non_zero_count[xy], 0, 48 * n);
++    for (int i = 0; i < 4; i++)
++        mrs_words(mv[i * b_stride], v, 16 * n);
++    mrs_words(&h->cur_pic.ref_index[0][4 * xy], 0, 4 * n);
++    mrs_skipped(h, sl, n);
++    for (int at = x; n > 0; ) { /* as many as share the cache lines of the chroma */
++        const int m = FFMIN(n, 4 - (at & 3));
++        uint8_t *d = h->cur_pic.f->data[0] + 16 * (at + y * ls);
++        uint8_t *cb = h->cur_pic.f->data[1] + 8 * (at + y * cs), *cr = h->cur_pic.f->data[2] + 8 * (at + y * cs);
++        const H264Ref *r = &sl->ref_list[0][0];
++        const ptrdiff_t from = 8 * at + (mx >> 3) + (8 * y + (my >> 3)) * cs;
++
++        ff_mrs_block(d, r->data[0] + 16 * at + (mx >> 2) + (16 * y + (my >> 2)) * ls, ls, 16 * m, 16);
++        if ((mx | my) & 7)
++            for (int i = 0; i < m; i++) {
++                h->h264chroma.put_h264_chroma_pixels_tab[0](cb + 8 * i, r->data[1] + from + 8 * i, cs, 8, mx & 7, my & 7);
++                h->h264chroma.put_h264_chroma_pixels_tab[0](cr + 8 * i, r->data[2] + from + 8 * i, cs, 8, mx & 7, my & 7);
++            }
++        else {
++            ff_mrs_block(cb, r->data[1] + from, cs, 8 * m, 8);
++            ff_mrs_block(cr, r->data[2] + from, cs, 8 * m, 8);
++        }
++        ff_mrs_moved(h, sl, at, m, d, cb, cr);
++        at += m;
++        n  -= m;
++    }
  }
 diff -ru a/libavcodec/h264_mb_template.c b/libavcodec/h264_mb_template.c
 --- a/libavcodec/h264_mb_template.c
@@ -422,7 +620,16 @@ diff -ru a/libavcodec/h264_mb_template.c b/libavcodec/h264_mb_template.c
  
      h->list_counts[mb_xy] = sl->list_count;
  
-@@ -245,6 +269,8 @@
+@@ -151,6 +175,8 @@
+         }
+     } else {
+         if (IS_INTRA(mb_type)) {
++            if (SIMPLE && !PIXEL_SHIFT && ff_mrs_claim)
++                mrs_fetch_intra(sl);
+             if (sl->deblocking_filter)
+                 xchg_mb_border(h, sl, dest_y, dest_cb, dest_cr, linesize,
+                                uvlinesize, 1, 0, SIMPLE, PIXEL_SHIFT);
+@@ -245,6 +271,8 @@
              }
          }
      }
@@ -527,17 +734,18 @@ diff -ru a/libavcodec/h264_mvpred.h b/libavcodec/h264_mvpred.h
 diff -ru a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
 --- a/libavcodec/h264_slice.c
 +++ b/libavcodec/h264_slice.c
-@@ -2547,6 +2547,9 @@
+@@ -2547,6 +2547,10 @@
      }
  }
  
-+extern int ff_mrs_still;
 +void ff_mrs_skip_run(const H264Context *h, H264SliceContext *sl);
++void ff_mrs_moved_run(const H264Context *h, H264SliceContext *sl);
++extern int ff_mrs_still;
 +
  static int decode_slice(struct AVCodecContext *avctx, void *arg)
  {
      H264SliceContext *sl = arg;
-@@ -2678,8 +2681,13 @@
+@@ -2678,8 +2682,17 @@
  
              ret = ff_h264_decode_mb_cavlc(h, sl);
  
@@ -546,12 +754,67 @@ diff -ru a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
 +                const int still = ff_mrs_still;
 +
                  ff_h264_hl_decode_mb(h, sl);
-+                if (still && sl->mb_skip_run > 0)
-+                    ff_mrs_skip_run(h, sl);
++                if (sl->mb_skip_run > 0) {
++                    if (still)
++                        ff_mrs_skip_run(h, sl);
++                    else
++                        ff_mrs_moved_run(h, sl);
++                }
 +            }
  
              // FIXME optimal? or let mb_decode decode 16x32 ?
              if (ret >= 0 && FRAME_MBAFF(h)) {
+diff -ru a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -587,6 +587,8 @@
+     }
+ }
+ 
++int ff_mrs_room;
++
+ static int decode_nal_units(H264Context *h, const uint8_t *buf, int buf_size)
+ {
+     AVCodecContext *const avctx = h->avctx;
+@@ -613,7 +615,8 @@
+     }
+ 
+     ret = ff_h2645_packet_split(&h->pkt, buf, buf_size, avctx, h->nal_length_size,
+-                                avctx->codec_id, !!h->is_avc * H2645_FLAG_IS_NALFF);
++                                avctx->codec_id, !!h->is_avc * H2645_FLAG_IS_NALFF |
++                                                 !!ff_mrs_room * H2645_FLAG_SMALL_PADDING);
+     if (ret < 0) {
+         av_log(avctx, AV_LOG_ERROR,
+                "Error splitting the input into NAL units.\n");
+diff -ru a/libavcodec/h264dec.h b/libavcodec/h264dec.h
+--- a/libavcodec/h264dec.h
++++ b/libavcodec/h264dec.h
+@@ -706,4 +706,25 @@
+ 
+ void ff_h264_set_erpic(ERPicture *dst, const H264Picture *src);
+ 
++/* MRS: the G3 waits when it is told to fetch a cache line (dcbt) while another one is on its way: 60-130 cycles each in a
++   row, 17 with other work in between. So the lines that are needed soon are listed, up to a NULL (g3dsp.c), and
++   the decoder asks for the next one here and there. */
++#define MRS_AHEAD (ARCH_PPC && !HAVE_ALTIVEC)
++extern const uint8_t **mrs_g3_line, *mrs_g3_lines[13];
++
++static av_always_inline void ff_mrs_ahead(void)
++{
++#if MRS_AHEAD
++    const uint8_t **l = mrs_g3_line, *p = *l;
++
++    if (p) {
++        mrs_g3_line = l + 1;
++        __asm__ volatile("dcbt 0,%0" :: "r"(p));
++    }
++#endif
++}
++
++/* MRS: set when MAX_MBPAIR_SIZE bytes after the packet can be read too: then it is not copied. */
++extern int ff_mrs_room;
++
+ #endif /* AVCODEC_H264DEC_H */
 diff -ru a/libavcodec/ppc/h264chroma_init.c b/libavcodec/ppc/h264chroma_init.c
 --- a/libavcodec/ppc/h264chroma_init.c
 +++ b/libavcodec/ppc/h264chroma_init.c

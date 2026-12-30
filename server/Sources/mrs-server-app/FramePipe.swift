@@ -38,6 +38,15 @@ final class FramePipe: @unchecked Sendable {
     private static let restingInterval = 0.2
     private var holding: Bool { resting && Date().timeIntervalSince(lastEncode) < Self.restingInterval }
 
+    private let repeats = Repeats()
+    private var lastSkip = Date.distantPast
+    private var soundChoice = SoundChoice()
+    private var soundForm = SoundChoice.Form.pcm
+    private var adpcm = Adpcm()
+    /// Sound handed to the connection that has not left yet, in records of 20 ms.
+    private var soundWaiting = 0
+    private static let soundBacklog = 5
+
     /// Capture only delivers changes, so a quiet screen needs two things from a timer: a few more
     /// passes over the last frame (rate control leaves the frame after a big change soft; the
     /// repeats sharpen it, at next to no bitrate), then a sign of life, because the screen drops
@@ -91,10 +100,19 @@ final class FramePipe: @unchecked Sendable {
     func submit(_ frame: CVPixelBuffer) {
         guard !stopped else { return }
         stats.captured()
+        // Next to nothing new to see, and the screen just missed a picture for lack of time. One that keeps up gets it: a
+        // slow scene changes no more than that. If the picture now stays as it is, the timer sends it all the same.
+        if easy, !lastPending, Date().timeIntervalSince(lastSkip) < 1, repeats.isRepeat(frame) {
+            stats.repeated(repeats.difference)
+            last = frame
+            quietTicks = 0
+            timer.schedule(deadline: .now() + Self.settleInterval)
+            return
+        }
         // Frames held back on purpose say nothing about the screen's speed.
         if !holding {
             if pace.didCapture() { encoder.setBitrate(pace.bitrate) }
-            if lastPending && !resting { skipped += 1; stats.skipped += 1 }
+            if lastPending && !resting { skipped += 1; stats.skipped += 1; lastSkip = Date() }
         }
         last = frame
         lastPending = true
@@ -127,7 +145,31 @@ final class FramePipe: @unchecked Sendable {
         encodePending()
     }
 
-    /// Send a control or audio record. Any thread.
+    /// The screen was muted or not, and says whether it understands compressed sound. On `queue`.
+    func wantsSound(_ bits: UInt8) { soundChoice.wanted = bits }
+
+    /// The Mac's sound. Any thread.
+    func sound(_ pcm: [UInt8]) {
+        queue.async { [weak self] in self?.sendSound(pcm) }
+    }
+
+    /// Tight: the screen does not get all pictures, or the sound itself piles up on the way.
+    private func sendSound(_ pcm: [UInt8]) {
+        guard !stopped else { return }
+        let form = soundChoice.form(slow: easy, tight: pace.bitrate < bitrate || soundWaiting >= Self.soundBacklog)
+        if form != soundForm {
+            soundForm = form
+            print("[session \(label)] sound: \(form)")
+        }
+        guard form != .none else { return }
+        for r in form == .adpcm ? adpcm.records(pcm) : AudioWire.records(pcm) {
+            soundWaiting += 1
+            stats.sound(bytes: r.count)
+            connection.send(content: Data(r), completion: .contentProcessed { [weak self] _ in self?.soundWaiting -= 1 })
+        }
+    }
+
+    /// Send a control record or a picture. Any thread.
     func send(_ record: [UInt8]) {
         connection.send(content: Data(record), completion: .contentProcessed { [label] error in
             if let error { print("[session \(label)] send error: \(error)") }
@@ -149,6 +191,7 @@ final class FramePipe: @unchecked Sendable {
         guard !stopped, lastPending, let frame = last, !holding, window.isOpen() else { return }
         lastPending = false
         lastEncode = Date()
+        if easy { repeats.willSend(frame) }
         pace.didEncode()
         stats.encoding()
         encoder.encode(frame)
@@ -189,7 +232,8 @@ struct PipeStats {
     private var lastCapture: Date?
     private var encodeStarted: [Date] = []
     private var gaps: [Double] = [], encodes: [Double] = [], acks: [Double] = []
-    private var frames = 0, bytes = 0
+    private var frames = 0, bytes = 0, soundBytes = 0
+    private var repeats = 0, repeatMean = 0, repeatMost = 0
     var skipped = 0
 
     mutating func captured() {
@@ -197,6 +241,12 @@ struct PipeStats {
         // A longer gap is a still picture, not a stutter (the same limit as the screen's).
         if let last = lastCapture, now.timeIntervalSince(last) <= 0.25 { gaps.append(now.timeIntervalSince(last) * 1000) }
         lastCapture = now
+    }
+
+    mutating func repeated(_ difference: (mean: Int, most: Int)) {
+        repeats += 1
+        repeatMean = max(repeatMean, difference.mean)
+        repeatMost = max(repeatMost, difference.most)
     }
 
     mutating func encoding() { encodeStarted.append(Date()) }
@@ -208,6 +258,8 @@ struct PipeStats {
         if !encodeStarted.isEmpty { encodes.append(Date().timeIntervalSince(encodeStarted.removeFirst()) * 1000) }
     }
 
+    mutating func sound(bytes n: Int) { soundBytes += n }
+
     mutating func acked(_ ts: UInt32, now: UInt32) { acks.append(Double(now &- ts)) }
 
     mutating func report(_ label: String) {
@@ -218,8 +270,8 @@ struct PipeStats {
             guard let max = v.last else { return "-" }
             return String(format: "%.1f/%.1f/%.1f", v[v.count / 2], v[Swift.min(v.count * 95 / 100, v.count - 1)], max)
         }
-        let line = String(format: "%.1f fps, skipped %d, %.1f Mbit/s; ms median/p95/max: ", Double(frames) / seconds, skipped,
-                          Double(bytes) * 8 / seconds / 1e6)
+        let line = String(format: "%.1f fps, skipped %d, repeats %d (%d/16, %d), %.1f Mbit/s, sound %.2f; ms median/p95/max: ", Double(frames) / seconds,
+                          skipped, repeats, repeatMean, repeatMost, Double(bytes) * 8 / seconds / 1e6, Double(soundBytes) * 8 / seconds / 1e6)
             + "capture gap \(s(gaps)), encode \(s(encodes)), sent to decoded \(s(acks))"
         Self.log.info("[\(label, privacy: .public)] \(line, privacy: .public)")
         let (last, pending) = (lastCapture, encodeStarted)

@@ -61,7 +61,7 @@ public struct StreamConfig: Equatable, Sendable {
     /// multi-core Mac; past the core count it just adds latency and memory.
     public var captureConcurrency: Int = 3
 
-    /// Software brightness for the streamed image, 0.0 ... 1.0. Initial value
+    /// Software brightness for the streamed image, 0.0 ... 2.0. Initial value
     /// only: the client owns this at runtime over the control channel, because
     /// the person who wants a dimmer screen is the one in front of the
     /// appliance, not the one in front of the Mac.
@@ -175,7 +175,7 @@ public final class StreamServer {
     /// needing the client to re-send it.
     private let brightnessControl = BrightnessControl()
 
-    /// Current software brightness, 0.0 ... 1.0.
+    /// Current software brightness, 0.0 ... 2.0.
     public var brightness: Double {
         get { brightnessControl.scale }
         set { setBrightness(newValue) }
@@ -370,7 +370,7 @@ public final class StreamServer {
                 if acceptInput { self.injector?.handle(events) }
             case .mic(let pcm):
                 if micDry { print("[audio] mic \(pcm.count) bytes") } else { self.micPlayback?.write(pcm) }
-            case .keepalive, .frameAck, .slow, .unhandled:
+            case .keepalive, .frameAck, .slow, .sound, .unhandled:
                 // Acknowledgements bound the delay for one pushed screen (DisplaySession). The
                 // broadcaster serves any number of clients and keeps its rate governor instead.
                 break
@@ -652,7 +652,7 @@ public final class StreamServer {
     /// desktop could sit unapplied and then be applied at the next unrelated
     /// screen change, which reads as the control being ignored.
     public func setBrightness(_ value: Double) {
-        guard value >= 0, value <= 1, value.isFinite else {
+        guard value >= 0, value <= BrightnessLUT.most, value.isFinite else {
             print("[stream] ignoring out-of-range brightness \(value)")
             return
         }

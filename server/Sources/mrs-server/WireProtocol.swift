@@ -10,6 +10,11 @@ public enum Wire {
     /// Client -> server only, no payload, first on a connection: the screen has a slow CPU and wants
     /// the stream that takes little decoding.
     public static let flagSlow: UInt8 = 0x01
+    /// Client -> server only, one payload byte of `sound...` bits, at connect and on every change:
+    /// which sound the screen has a use for. One that never says gets PCM.
+    public static let flagSound: UInt8 = 0x02
+    public static let soundOn: UInt8 = 1    // not muted
+    public static let soundAdpcm: UInt8 = 2 // understands compressed sound
     public static let flagEndOfStream: UInt8 = 0x04
     public static let flagUnchanged: UInt8 = 0x08
     /// Client -> server only: a measured client FPS, as a u64 BE of
@@ -20,7 +25,7 @@ public enum Wire {
     /// u64 BE of thousandths, so 0.625 travels as 625 and 1.0 as 1000.
     ///
     /// Thousandths rather than a byte, for the same reason the FPS report is
-    /// millifps: a 0-1000 range does not divide into 256 steps a user could tell
+    /// millifps: a 0-2000 range does not divide into 256 steps a user could tell
     /// apart. Unlike a hardware backlight this needs no second TCC grant and no
     /// IOKit call, because it is a table applied to pixels the server already
     /// owns - see Brightness.swift for why there is no other option on the

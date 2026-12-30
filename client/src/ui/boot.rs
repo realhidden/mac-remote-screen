@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::canvas::{dim, rgb, Canvas, Color, BLACK};
+use super::canvas::{dim, rgb, units, Canvas, Color, BLACK};
 use super::keymap::UiKey;
 
 const FG: Color = rgb(225, 225, 235);
@@ -44,7 +44,7 @@ pub fn render(cv: &mut Canvas, elapsed: Duration, status: &str) {
     // The sweeping bar.
     let bw = (w * 28 / 100).max(40);
     let bh = (3 * u) as i32;
-    let by = ty + 7 * s as i32 + 26 * u as i32;
+    let by = ty + units(7, s) + units(26, u);
     let bx = cx - bw / 2;
     cv.fill(bx, by, bw, bh, FAINT);
     let seg = bw / 5;
@@ -52,8 +52,8 @@ pub fn render(cv: &mut Canvas, elapsed: Duration, status: &str) {
     let x = bx + ((bw - seg) as f64 * sweep(t)) as i32;
     cv.fill(x, by, seg, bh, ACCENT);
 
-    cv.text_centered(cx, by + 18 * u as i32, status, 2 * u, DIM);
-    cv.text_centered(cx, h - 24 * u as i32, "Shift: boot log", u, dim(DIM, 140));
+    cv.text_centered(cx, by + units(18, u), status, 2 * u, DIM);
+    cv.text_centered(cx, h - units(24, u), "Shift: boot log", u, dim(DIM, 140));
 }
 
 /// dmesg plus the appliance log, wrapped to `cols` and scrollable.
@@ -79,9 +79,11 @@ impl LogView {
         if let Ok(o) = std::process::Command::new("dmesg").stderr(std::process::Stdio::null()).output() {
             v.extend(String::from_utf8_lossy(&o.stdout).lines().map(str::to_string));
         }
-        if let Ok(t) = std::fs::read_to_string("/var/log/mrs.log") {
-            v.push("--- appliance log ---".into());
-            v.extend(t.lines().map(str::to_string));
+        for (what, path) in [("appliance", "/var/log/mrs.log"), ("sshd", "/var/log/sshd.log")] {
+            if let Some(t) = std::fs::read_to_string(path).ok().filter(|t| !t.is_empty()) {
+                v.push(format!("--- {what} log ---"));
+                v.extend(t.lines().map(str::to_string));
+            }
         }
         if v.is_empty() {
             v.push("(no log available)".into());
@@ -125,7 +127,7 @@ impl LogView {
 
     pub fn page_rows(cv: &Canvas) -> usize {
         let s = Self::scale(cv);
-        (cv.h / (9 * s)).saturating_sub(2).max(1)
+        (cv.h / units(9, s) as usize).saturating_sub(2).max(1)
     }
 
     fn scale(cv: &Canvas) -> usize {
@@ -135,8 +137,8 @@ impl LogView {
     pub fn render(&self, cv: &mut Canvas) {
         cv.clear(BLACK);
         let s = Self::scale(cv);
-        let lh = 9 * s;
-        let cols = (cv.w.saturating_sub(16)) / (6 * s);
+        let lh = units(9, s) as usize;
+        let cols = (cv.w.saturating_sub(16)) / units(6, s) as usize;
         let rows = Self::page_rows(cv);
         let all = self.wrapped(cols.max(10));
         let end = all.len().saturating_sub(self.up.min(all.len().saturating_sub(1)));

@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::boot::{self, LogView};
-use super::canvas::{dim, rgb, Canvas, Color, BLACK};
+use super::canvas::{dim, rgb, units, Canvas, Color, BLACK};
 use super::install::{self, Installer, Stick, StickWatch};
 use super::demo::Demo;
 use super::keycap::{self, hint, Hint};
@@ -24,6 +24,7 @@ const DIM: Color = rgb(120, 120, 132);
 const FAINT: Color = rgb(60, 60, 70);
 const OK: Color = rgb(80, 200, 110);
 const WARN: Color = rgb(255, 176, 0);
+const NO_WPA: &str = "This card cannot do WPA";
 const SEL: Color = rgb(255, 255, 255);
 /// QR codes are read dark-on-light, whatever the screen's theme.
 const QR_LIGHT: Color = rgb(235, 235, 235);
@@ -410,7 +411,9 @@ impl Standby {
                             self.mode = Mode::Manual;
                         } else {
                             let n = &snap.networks[self.sel];
-                            if n.secured {
+                            if n.secured && snap.no_wpa() {
+                                self.message = Some(NO_WPA.into());
+                            } else if n.secured {
                                 self.input.clear();
                                 self.mode = Mode::Password { ssid: n.ssid.clone(), known_secured: true, show: false };
                             } else {
@@ -445,7 +448,13 @@ impl Standby {
                 UiKey::Char(c) if self.input.len() < 63 && !c.is_control() => self.input.push(c),
                 UiKey::Enter => {
                     let open = self.input.is_empty() && !known_secured;
-                    let res = if open { Ok(()) } else { psk_ok(&self.input) };
+                    let res = if open {
+                        Ok(())
+                    } else if snap.no_wpa() {
+                        Err(NO_WPA.into())
+                    } else {
+                        psk_ok(&self.input)
+                    };
                     match res {
                         Ok(()) => {
                             let psk = (!open).then(|| self.input.clone());
@@ -602,7 +611,7 @@ impl Standby {
         // wider than a third of it); sprite + gap + name are then centred as one group.
         let sk = sprite.map_or(1, |s| ((h * 30 / 100 + s.h as i32 / 2) / s.h as i32).min((w / 3) / s.w as i32).clamp(1, 4));
         let sw = sprite.map_or(0, |s| s.w as i32 * sk);
-        let sgap = if sprite.is_some() { 24 * u as i32 } else { 0 };
+        let sgap = if sprite.is_some() { units(24, u) } else { 0 };
         // As wide as fits, but no taller than the screen allows: on a 4:3 panel (the iBook's
         // 1024x768) the width alone gave a name that crowded the panels below.
         let ns = Canvas::fit_scale(&text, (cv.w * 85 / 100).saturating_sub((sw + sgap) as usize), (cv.h / 128).clamp(2, 16));
@@ -618,9 +627,9 @@ impl Standby {
         let group_left = cx - (sw + sgap + colw) / 2;
         let name_cx = group_left + sw + sgap + colw / 2;
         let sub_cx = name_cx;
-        let base_sy = base_ny + nh + 14 * u as i32;
+        let base_sy = base_ny + nh + units(14, u);
         let sh = sprite.map_or(0, |s| s.h as i32 * sk);
-        let base_spy = ((base_ny + base_sy + 7 * ss as i32) / 2 - sh / 2).max(4 * u as i32);
+        let base_spy = ((base_ny + base_sy + 7 * ss as i32) / 2 - sh / 2).max(units(4, u));
 
         // Idle (no input for IDLE_AFTER, CapsLock off): the panels fade out and the name block
         // floats to the vertical middle; any touch brings both back. Eased, IDLE_SLIDE long.
@@ -647,18 +656,18 @@ impl Standby {
         // (The drift moves the whole composition; it is zero on average.) They stay where they
         // are while idle and only fade; drawn first so the name block can float over them.
         if e < 0.999 {
-            let gap = ((w as f64 * 0.04) as i32).max(16 * u as i32);
+            let gap = ((w as f64 * 0.04) as i32).max(units(16, u));
             let pw = (w - 3 * gap) / 2;
             // Below the text block and below the animal: the sprite is ~30% of the screen tall
             // and centred on the text, so on a 4:3 panel (1024x768) its feet reached into the
             // MACHINE box's top edge while the panels were placed from the text alone.
-            let py = (base_sy + 14 * u as i32 * 2 + 28 * u as i32).max(base_spy + sh + 14 * u as i32);
-            let ph = (h - py - 20 * u as i32 + dy).max(60);
+            let py = (base_sy + units(14, u) * 2 + units(28, u)).max(base_spy + sh + units(14, u));
+            let ph = (h - py - units(20, u) + dy).max(60);
             let lx = gap + dx;
             let rx = lx + pw + gap;
             self.info_box(cv, lx, py, pw, ph, u, &info);
             self.wifi_box(cv, rx, py, pw, ph, u, &snap, now);
-            keycap::draw(cv, rx + pw - 8 * u as i32, py + ph - 8 * u as i32, u, &self.hints());
+            keycap::draw(cv, rx + pw - units(8, u), py + ph - units(8, u), u, &self.hints());
             if e > 0.0 {
                 cv.fade(lx - 2, py - 2, rx + pw - lx + 4, ph + 4, 1.0 - e);
             }
@@ -674,11 +683,11 @@ impl Standby {
         // only thing that changes between redraws most of the time.
         cv.text_centered(sub_cx, sy, &sub, ss, DIM);
         let on = now.duration_since(self.start).as_secs() % 2 == 0;
-        let dot = 3 * u as i32;
-        let dotx = sub_cx + Canvas::text_width(&sub, ss) as i32 / 2 + 10 * u as i32;
-        cv.fill(dotx, sy + 2 * u as i32, dot, dot, if on { OK } else { FAINT });
+        let dot = units(3, u);
+        let dotx = sub_cx + Canvas::text_width(&sub, ss) as i32 / 2 + units(10, u);
+        cv.fill(dotx, sy + units(2, u), dot, dot, if on { OK } else { FAINT });
         if let Some(s) = sprite {
-            s.draw(cv, group_left.max(4 * u as i32), spy, sk, name.rgb);
+            s.draw(cv, group_left.max(units(4, u)), spy, sk, name.rgb);
         }
     }
 
@@ -726,12 +735,12 @@ impl Standby {
         let u = (cv.h / 384).max(1).min((cv.w / 480).max(1));
         let uu = u as i32;
         let (w, h) = (cv.w as i32, cv.h as i32);
-        let margin = (w / 20).max(12 * uu);
-        let mid = w / 2 + 6 * uu;
+        let margin = (w / 20).max(units(12, u));
+        let mid = w / 2 + units(6, u);
         let top = h / 12;
         const SOFT: Color = rgb(160, 160, 172); // a DIM that holds up on the backdrop
         cv.text(margin, top, "Keys", u * 2, SEL);
-        let mut y = top + 30 * uu;
+        let mut y = top + units(30, u);
         let mut keys: Vec<(&[&str], &str, Option<Color>)> = vec![];
         if self.on_usb {
             keys.push((&["I"], "install or update", Some(OK)));
@@ -743,7 +752,7 @@ impl Standby {
             (&["F7"], "look for networks again", None),
             (&["Tab"], "WiFi or Tailscale", None),
             (&["left", "right"], "pointer speed", None),
-            (&["F1", "F2"], "backlight", None),
+            (&["F1", "F2"], "brightness", None),
             (&["F10", "F11", "F12"], "mute, quieter, louder", None),
             (&["Caps Lock"], "stats box, F7 for details", None),
         ]);
@@ -751,15 +760,15 @@ impl Standby {
             let at = keys.len() - 2; // after the backlight
             keys.insert(at, (&["F5", "F6"], "key light, Shift: automatic", None));
         }
-        let col = keys.iter().map(|k| keycap::keys_width(k.0, u)).max().unwrap_or(0) + 10 * uu;
+        let col = keys.iter().map(|k| keycap::keys_width(k.0, u)).max().unwrap_or(0) + units(10, u);
         for (k, what, accent) in keys {
             keycap::draw_keys(cv, margin, y, u, k, accent);
-            cv.text(margin + col, y + 3 * uu - uu / 2, what, u, accent.unwrap_or(FG));
-            y += keycap::LINE * uu;
+            cv.text(margin + col, y + units(3, u) - uu / 2, what, u, accent.unwrap_or(FG));
+            y += units(keycap::LINE, u);
         }
 
         cv.text(mid, top, "About", u * 2, SEL);
-        let mut y = top + 33 * uu;
+        let mut y = top + units(33, u);
         let ip = i.primary_ip();
         let mac = if link.connected {
             if link.serving { format!("in use by {}", link.server) } else { link.server.clone() }
@@ -770,18 +779,18 @@ impl Standby {
         } else {
             format!("{} (down)", link.server)
         };
-        let cols = ((w - margin - mid) / (6 * uu)) as usize;
+        let cols = ((w - margin - mid) / (units(6, u))) as usize;
         for (label, v) in [("name", name), ("address", if ip.is_empty() { "none yet" } else { &ip }), ("model", &i.model),
             ("system", &i.os), ("build", &install::own_version()), ("status", &mac)] {
             if !v.is_empty() {
                 cv.text(mid, y, label, u, SOFT);
-                cv.text(mid + 54 * uu, y, &v.chars().take(cols.saturating_sub(9)).collect::<String>(), u, FG);
-                y += 13 * uu;
+                cv.text(mid + units(54, u), y, &v.chars().take(cols.saturating_sub(9)).collect::<String>(), u, FG);
+                y += units(13, u);
             }
         }
-        y += 12 * uu;
+        y += units(12, u);
         cv.text(mid, y, "\u{a9} 2026 Zsombor Paróczi", u, SOFT);
-        cv.text(mid, y + 13 * uu, "github.com/realhidden/mac-remote-screen", u, FG);
+        cv.text(mid, y + units(13, u), "github.com/realhidden/mac-remote-screen", u, FG);
         keycap::draw(cv, w - margin, h - top / 2, u, &[hint(&["Esc"], "close")]);
     }
 
@@ -789,23 +798,23 @@ impl Standby {
     fn panel(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, u: usize, title: &str) -> (i32, i32) {
         cv.outline(x, y, w, h, 1, FAINT);
         if title.is_empty() {
-            return (x + 8 * u as i32, y + 6 * u as i32);
+            return (x + units(8, u), y + units(6, u));
         }
-        cv.text(x + 8 * u as i32, y + 6 * u as i32, title, u, DIM);
-        (x + 8 * u as i32, y + 6 * u as i32 + 14 * u as i32)
+        cv.text(x + units(8, u), y + units(6, u), title, u, DIM);
+        (x + units(8, u), y + units(6, u) + units(14, u))
     }
 
     fn info_box(&self, cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, u: usize, i: &Info) {
         let (tx, mut ty) = Self::panel(cv, x, y, w, h, u, "");
-        let lh = 11 * u as i32;
-        let cols = ((w - 16 * u as i32) / (6 * u as i32)) as usize;
+        let lh = units(11, u);
+        let cols = ((w - units(16, u)) / (units(6, u))) as usize;
         let mut row = |cv: &mut Canvas, label: &str, val: &str, c: Color| {
             if ty + lh > y + h {
                 return;
             }
             cv.text(tx, ty, label, u, DIM);
             let v: String = val.chars().take(cols.saturating_sub(10)).collect();
-            cv.text(tx + 9 * 6 * u as i32, ty, &v, u, c);
+            cv.text(tx + units(54, u), ty, &v, u, c);
             ty += lh;
         };
         row(cv, "model", &i.model, FG);
@@ -909,8 +918,8 @@ impl Standby {
             None => "WIFI".to_string(),
         };
         let (tx, mut ty) = Self::panel(cv, x, y, w, h, u, &title);
-        let lh = 12 * u as i32;
-        let cols = ((w - 16 * u as i32) / (6 * u as i32)) as usize;
+        let lh = units(12, u);
+        let cols = ((w - units(16, u)) / (units(6, u))) as usize;
         let clip = |t: &str, n: usize| -> String { t.chars().take(n).collect() };
 
         if s.iface.is_none() {
@@ -928,15 +937,21 @@ impl Standby {
         ty += lh;
         // Errors and notices get their own line right under the status, so they never share
         // space with the list or the key hints (and the list below simply starts one row lower).
-        if let Some(m) = self.message.as_ref().or(s.error.as_ref()) {
+        if let Some(m) = self.message.as_ref().or(s.refused.as_ref()).or(s.error.as_ref()) {
             cv.text(tx, ty, &clip(m, cols), u, WARN);
             ty += lh;
         }
-        ty += 4 * u as i32;
+        if s.no_wpa() && !matches!(s.state, LinkState::Connected { .. }) {
+            for t in ["AirPort card from before WPA:", "open networks only.", "Use a network cable."] {
+                cv.text(tx, ty, &clip(t, cols), u, DIM);
+                ty += lh;
+            }
+        }
+        ty += units(4, u);
 
         match &self.mode {
             Mode::List => {
-                let visible = (((y + h - (keycap::CAP + 12) * u as i32 - ty) / lh).max(1)) as usize;
+                let visible = (((y + h - units(keycap::CAP + 12, u) - ty) / lh).max(1)) as usize;
                 let rows = s.networks.len() + 1;
                 let first = self.sel.saturating_sub(visible - 1).min(rows.saturating_sub(visible));
                 for idx in first..rows.min(first + visible) {
@@ -945,10 +960,10 @@ impl Standby {
                         cv.text(tx, ty, ">", u, SEL);
                     }
                     if let Some(n) = s.networks.get(idx) {
-                        cv.text(tx + 12 * u as i32, ty, &clip(&n.ssid, cols.saturating_sub(18)), u, if selected { SEL } else { FG });
-                        Self::bars(cv, x + w - 50 * u as i32, ty, u, n);
+                        cv.text(tx + units(12, u), ty, &clip(&n.ssid, cols.saturating_sub(18)), u, if selected { SEL } else { FG });
+                        Self::bars(cv, x + w - units(50, u), ty, u, n);
                     } else {
-                        cv.text(tx + 12 * u as i32, ty, "Other network...", u, if selected { SEL } else { DIM });
+                        cv.text(tx + units(12, u), ty, "Other network...", u, if selected { SEL } else { DIM });
                     }
                     ty += lh;
                 }
@@ -971,14 +986,14 @@ impl Standby {
     fn ts_box(&self, cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, u: usize, now: Instant) {
         let s = self.ts.snapshot();
         let (tx, mut ty) = Self::panel(cv, x, y, w, h, u, "TAILSCALE");
-        let lh = 12 * u as i32;
-        let full_cols = ((w - 16 * u as i32) / (6 * u as i32)) as usize;
+        let lh = units(12, u);
+        let full_cols = ((w - units(16, u)) / (units(6, u))) as usize;
         let mut cols = full_cols;
         // The login link as a QR code, at the right of the panel so the menu does not move;
         // the text column narrows to stay clear of it. Not while a key is typed, which needs the width.
         if let Some(url) = s.login_url.as_ref().filter(|_| self.ts_mode != TsMode::Key) {
-            if let Some(side) = Self::qr(cv, x + w - 8 * u as i32, ty, (h / 2).min(w / 3), url) {
-                cols = cols.saturating_sub(((side + 8 * u as i32) / (6 * u as i32)) as usize);
+            if let Some(side) = Self::qr(cv, x + w - units(8, u), ty, (h / 2).min(w / 3), url) {
+                cols = cols.saturating_sub(((side + units(8, u)) / (units(6, u))) as usize);
             }
         }
         let clip = |t: &str, n: usize| -> String { t.chars().take(n).collect() };
@@ -993,8 +1008,8 @@ impl Standby {
         cv.text(tx, ty, &clip(&st, cols), u, c);
         ty += lh;
         if s.busy {
-            Self::spinner(cv, tx + 4 * u as i32, ty + 4 * u as i32, u, now);
-            cv.text(tx + 14 * u as i32, ty, &clip(if s.state == TsState::Running { "working..." } else { "logging in..." }, cols), u, WARN);
+            Self::spinner(cv, tx + units(4, u), ty + units(4, u), u, now);
+            cv.text(tx + units(14, u), ty, &clip(if s.state == TsState::Running { "working..." } else { "logging in..." }, cols), u, WARN);
             ty += lh;
         }
         if s.state == TsState::Running && !s.host.is_empty() {
@@ -1005,7 +1020,7 @@ impl Standby {
             cv.text(tx, ty, &clip(m, cols), u, WARN);
             ty += lh;
         }
-        ty += 4 * u as i32;
+        ty += units(4, u);
 
         if self.ts_mode == TsMode::Key {
             cv.text(tx, ty, "Auth key (tskey-auth-...):", u, DIM);
@@ -1024,7 +1039,7 @@ impl Standby {
                 rest = &rest[cut..];
                 ty += lh;
             }
-            ty += 4 * u as i32;
+            ty += units(4, u);
         }
         let items = ts_items(&s);
         for (i, (_, label)) in items.iter().enumerate() {
@@ -1032,7 +1047,7 @@ impl Standby {
             if selected {
                 cv.text(tx, ty, ">", u, SEL);
             }
-            cv.text(tx + 12 * u as i32, ty, &clip(label, cols.saturating_sub(3)), u, if selected { SEL } else { FG });
+            cv.text(tx + units(12, u), ty, &clip(label, cols.saturating_sub(3)), u, if selected { SEL } else { FG });
             ty += lh;
         }
     }
@@ -1075,12 +1090,12 @@ impl Standby {
     fn field(&self, cv: &mut Canvas, x: i32, y: i32, u: usize, text: &str, now: Instant) {
         let cols = 30;
         let t: String = text.chars().rev().take(cols).collect::<Vec<_>>().into_iter().rev().collect();
-        let w = (cols * 6 + 8) as i32 * u as i32;
-        cv.outline(x, y - 3 * u as i32, w, 12 * u as i32 + 2, 1, DIM);
-        cv.text(x + 4 * u as i32, y, &t, u, SEL);
+        let w = units(cols as i32 * 6 + 8, u);
+        cv.outline(x, y - units(3, u), w, units(12, u) + 2, 1, DIM);
+        cv.text(x + units(4, u), y, &t, u, SEL);
         if now.duration_since(self.start).as_millis() / 500 % 2 == 0 {
-            let cx = x + 4 * u as i32 + Canvas::text_width(&t, u) as i32 + u as i32 * 2;
-            cv.fill(cx, y, u as i32, 7 * u as i32, SEL);
+            let cx = x + units(4, u) + Canvas::text_width(&t, u) as i32 + units(2, u);
+            cv.fill(cx, y, u as i32, units(7, u), SEL);
         }
     }
 
@@ -1093,10 +1108,10 @@ impl Standby {
         };
         for b in 0..4 {
             let bh = (2 + b * 2) as i32 * u as i32 / 2 + u as i32;
-            cv.fill(x + b as i32 * 4 * u as i32, y + 7 * u as i32 - bh, 3 * u as i32, bh, if b < lit { FG } else { dim(FG, 50) });
+            cv.fill(x + b as i32 * units(4, u), y + units(7, u) - bh, units(3, u), bh, if b < lit { FG } else { dim(FG, 50) });
         }
         if n.secured {
-            cv.text(x + 18 * u as i32, y, "WPA", u, DIM);
+            cv.text(x + units(18, u), y, "WPA", u, DIM);
         }
     }
 }
@@ -1151,6 +1166,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(matches!(s.wifi.snapshot().state, LinkState::Connected { ref ssid, .. } if ssid == "HomeNet"));
+    }
+
+    fn with(m: Mock) -> Standby {
+        let mut s = Standby::new(Wifi::start(Box::new(m)), Collector::start(), Instant::now());
+        s.booting = false;
+        wait_networks(&s);
+        s
+    }
+
+    fn dump(s: &mut Standby, name: &str) {
+        if let Ok(d) = std::env::var("MRS_DUMP_DIR") {
+            let mut cv = Canvas::new(1024, 768);
+            s.render(&mut cv, Instant::now(), &LinkInfo::default());
+            std::fs::write(format!("{d}/standby-{name}.png"), crate::display::snapshot::encode_png_bgra(&cv.px, 1024, 768)).unwrap();
+        }
+    }
+
+    /// "Connecting..." for good was all that a wrong password brought.
+    #[test]
+    fn a_network_that_does_not_let_us_in_is_named() {
+        let mut m = Mock::new();
+        m.shut = "HomeNet";
+        let mut s = with(m);
+        s.key(UiKey::Enter);
+        for c in "wrongpassword".chars() {
+            s.key(UiKey::Char(c));
+        }
+        s.key(UiKey::Enter);
+        let t = Instant::now();
+        while s.wifi.snapshot().refused.is_none() && t.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let w = s.wifi.snapshot();
+        assert!(w.refused.is_some_and(|r| r.contains("HomeNet")) && w.state == LinkState::Disconnected);
+        wait_networks(&s); // a scan does not take it away
+        assert!(s.wifi.snapshot().refused.is_some());
+        dump(&mut s, "refused");
+        s.wifi.connect("CoffeeShop Guest", None);
+        let t = Instant::now();
+        while !matches!(s.wifi.snapshot().state, LinkState::Connected { .. }) && t.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(matches!(s.wifi.snapshot().state, LinkState::Connected { .. }) && s.wifi.snapshot().refused.is_none());
+    }
+
+    #[test]
+    fn a_card_without_wpa_asks_for_no_password() {
+        let mut m = Mock::new();
+        m.iface = "wi0";
+        let mut s = with(m);
+        assert!(s.wifi.snapshot().no_wpa());
+        s.key(UiKey::Enter); // HomeNet (secured)
+        assert_eq!((&s.mode, s.message.as_deref()), (&Mode::List, Some(NO_WPA)));
+        dump(&mut s, "no-wpa");
+        for i in ["bwi0", "wlan0", "bwn_pci0", "iwn0", "ath0"] {
+            assert!(!WifiSnapshot { iface: Some(i.into()), ..Default::default() }.no_wpa(), "{i}");
+        }
     }
 
     #[test]

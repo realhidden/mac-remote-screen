@@ -205,7 +205,10 @@ static IMAGE_BRIGHTNESS: std::sync::atomic::AtomicU32 =
 /// The default, and the value the server starts from.
 pub const FULL_BRIGHTNESS_MILLI: u32 = 1000;
 
-/// Set the software brightness of the streamed image, `0.0 ..= 1.0`.
+/// Twice as bright, for old tubes: the Mac lifts the middle tones, black and white stay.
+pub const MAX_BRIGHTNESS_MILLI: u32 = 2000;
+
+/// Set the software brightness of the streamed image, `0.0 ..= 2.0`.
 ///
 /// Clamped rather than rejected, matching `StreamServer.setBrightness`, and for
 /// the same reason the server clamps: a brightness key that walks off the end of
@@ -217,7 +220,7 @@ pub const FULL_BRIGHTNESS_MILLI: u32 = 1000;
 /// because a brightness the user has already released the key for is stale.
 pub fn set_image_brightness(scale: f64) -> u32 {
     let clamped = if scale.is_finite() {
-        scale.clamp(0.0, 1.0)
+        scale.clamp(0.0, MAX_BRIGHTNESS_MILLI as f64 / 1000.0)
     } else {
         1.0
     };
@@ -381,7 +384,7 @@ pub fn push_input(ev: mrs_common::input::Event) {
 static REPORT: Mutex<bool> = Mutex::new(false);
 static REPORT_CV: std::sync::Condvar = std::sync::Condvar::new();
 
-fn wake_reporter() {
+pub fn wake_reporter() {
     *REPORT.lock().unwrap_or_else(|p| p.into_inner()) = true;
     REPORT_CV.notify_all();
 }
@@ -507,12 +510,57 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bytes pulled from the socket per `read()`.
 ///
 /// Big enough that a keyframe (100-300 KB) takes a few reads, not twenty.
-/// Allocated once per connection and reused for the life of the loop. The
-/// obvious spelling - `let mut chunk = [0u8; READ_CHUNK];` inside the loop -
-/// puts a fresh stack slot in the reader on every pass, which is a memset
-/// of the whole buffer per read: work sitting between two reads, on the one
-/// thread whose only job is to make the next read sooner.
 const READ_CHUNK: usize = 128 * 1024;
+
+/// What has arrived and is not used up: read from the socket and decoded in the same place. Each
+/// copy on the way was 0.7% of the time a G3 has for a film.
+struct Inbox {
+    /// `from..to` is what there is; `decoder::ROOM` bytes after `to` always exist.
+    mem: Vec<u8>,
+    from: usize,
+    to: usize,
+}
+
+impl Inbox {
+    fn new(first: &[u8]) -> Self {
+        let mut mem = vec![0; first.len() + 2 * READ_CHUNK + crate::decoder::ROOM];
+        mem[..first.len()].copy_from_slice(first);
+        Inbox { mem, from: 0, to: first.len() }
+    }
+
+    /// Where the next `READ_CHUNK` bytes go; `came` says how many did.
+    fn space(&mut self) -> &mut [u8] {
+        if self.from == self.to {
+            (self.from, self.to) = (0, 0);
+        }
+        let room = READ_CHUNK + crate::decoder::ROOM;
+        if self.to + room > self.mem.len() {
+            self.mem.copy_within(self.from..self.to, 0);
+            (self.from, self.to) = (0, self.to - self.from);
+            if self.to + room > self.mem.len() {
+                self.mem.resize((2 * self.to).max(READ_CHUNK) + room, 0);
+            }
+        }
+        &mut self.mem[self.to..self.to + READ_CHUNK]
+    }
+
+    fn came(&mut self, n: usize) {
+        self.to += n;
+    }
+
+    fn used(&mut self, n: usize) {
+        self.from += n;
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.mem[self.from..self.to]
+    }
+
+    /// `bytes` and all of the memory behind them.
+    fn beyond(&self) -> &[u8] {
+        &self.mem[self.from..]
+    }
+}
 
 /// The largest record this client will assemble, payload included.
 ///
@@ -1128,9 +1176,9 @@ fn make_decoder(codec: &str, width: usize, height: usize) -> Result<Box<dyn Deco
                     )));
                 }
             }
-            // PowerPC with AltiVec; a G3 stays with openh264.
+            // PowerPC.
             #[cfg(has_avcodec)]
-            if crate::decoder::avcodec::altivec() && std::env::var("MRS_DECODER").map_or(true, |v| v != "openh264") {
+            if std::env::var("MRS_DECODER").map_or(true, |v| v != "openh264") {
                 if let Some(d) = crate::decoder::avcodec::AvDecoder::new(width, height) {
                     return Ok(Box::new(d));
                 }
@@ -1223,6 +1271,12 @@ fn spawn_control_reporter(
             );
         }
 
+        let sound = |w: u8| [CONTROL_MAGIC, mrs_common::FLAG_SOUND, 0, 0, 0, 0, 0, 0, 0, 1, w];
+        let mut sent_sound = crate::audio::wanted();
+        if !send(&sound(sent_sound)) {
+            return;
+        }
+
         // Acknowledgements belong to one connection: a later server restarts ts_ms at 0.
         FRAME_ACK.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut sent_ack = 0u64;
@@ -1242,6 +1296,13 @@ fn spawn_control_reporter(
                     if !send(&mrs_common::input::record(chunk)) {
                         return;
                     }
+                }
+            }
+            let wanted = crate::audio::wanted();
+            if wanted != sent_sound {
+                sent_sound = wanted;
+                if !send(&sound(wanted)) {
+                    return;
                 }
             }
             for pcm in crate::audio::take_mic() {
@@ -1319,9 +1380,8 @@ fn read_frames(
     decoder: &mut Box<dyn Decoder>,
 ) -> FrameLoopOutcome {
     // Allocated once and reused for the life of the connection. Neither grows
-    // in the steady state: the read buffer is drained by the length of a
-    // record every pass, and the batch is cleared and refilled.
-    let mut chunk = vec![0u8; READ_CHUNK];
+    // in the steady state.
+    let mut inbox = Inbox::new(&std::mem::take(buf));
     let mut batch: Vec<Record> = Vec::with_capacity(MAX_BATCH_RECORDS);
     // The clock is a system call on NetBSD, 1.6 us on a G4: read twice a round, not five times.
     let mut idle_since = std::time::Instant::now();
@@ -1339,7 +1399,7 @@ fn read_frames(
         // answer and it is this number. A read that blocks for most of its life
         // is the reader waiting on the Mac, which no amount of threading fixes.
         let received;
-        match stream.read(&mut chunk) {
+        match stream.read(inbox.space()) {
             Ok(0) => return FrameLoopOutcome::Disconnected,
             Ok(n) => {
                 received = std::time::Instant::now();
@@ -1347,7 +1407,7 @@ fn read_frames(
                 if let Ok(mut t) = LAST_RECEIVED.lock() {
                     *t = Some(received);
                 }
-                buf.extend_from_slice(&chunk[..n]);
+                inbox.came(n);
             }
             Err(e) => {
                 use std::io::ErrorKind;
@@ -1361,24 +1421,20 @@ fn read_frames(
         }
 
         // Stage 2: parse. Index every record the buffer holds, without moving
-        // the bytes - the batch is a list of ranges into `buf`, not a copy of
+        // the bytes - the batch is a list of ranges into it, not a copy of
         // it, so there is no per-frame allocation between two reads any more.
-        let parsed = scan_records(buf, &mut batch);
+        let parsed = scan_records(inbox.bytes(), &mut batch);
 
         // Stage 3: decode, in arrival order, straight out of the read buffer,
         // and hand each picture to the display. This is the only place a frame
         // is decoded and the only place one is dropped, and neither is changed
         // by the split - the reference chain is as intact here as it was when
         // this ran inline between two `drain`s.
-        let consumer_gone = dispatch_batch(&batch, buf, tx, decoder).is_err();
+        let consumer_gone = dispatch_batch(&batch, inbox.beyond(), tx, decoder).is_err();
         idle_since = std::time::Instant::now();
         crate::timing::record_dispatch((idle_since - received).as_nanos() as u64);
 
-        // Now the buffer can let go of what has been decoded, in one shift for
-        // the whole batch rather than one per frame.
-        if parsed.consumed > 0 {
-            buf.drain(..parsed.consumed);
-        }
+        inbox.used(parsed.consumed);
 
         if consumer_gone {
             return FrameLoopOutcome::ConsumerGone;
@@ -1407,8 +1463,7 @@ fn read_frames(
 /// the buffer with `to_vec()` so the buffer could be drained before the decode
 /// - an allocation and a whole-frame memcpy per frame, on the one thread whose
 /// only job is to make the next `read()` happen sooner. The batch is decoded in
-/// place instead, so the copy is gone and `drain` runs once per batch rather
-/// than once per record.
+/// place instead.
 #[derive(Clone, Copy)]
 struct Record {
     /// First byte of the payload, i.e. just past the header.
@@ -1421,13 +1476,8 @@ struct Record {
 
 /// What one pass over the buffer found.
 struct Parsed {
-    /// Bytes at the front of the buffer that are finished with, to be drained
-    /// by the caller once the batch has been decoded.
-    ///
-    /// The caller does it, and does it *after* decoding: the records are
-    /// indices into this buffer, and `drain` moves the bytes after the cut down
-    /// to offset zero, so a consumed record is only readable while its bytes
-    /// are still where they were put.
+    /// Bytes at the front of the buffer that are finished with once the batch has been decoded:
+    /// the records are indices into it.
     consumed: usize,
     /// Where parsing stopped. Whatever it is, the records indexed *before* it
     /// are real and still get decoded - which is what the old inline loop did,
@@ -1487,7 +1537,7 @@ fn scan_records(buf: &[u8], records: &mut Vec<Record>) -> Parsed {
         // control record carries no payload: it either says the server is
         // stopping or that nothing has changed, and neither is a frame.
         if header.magic == mrs_common::AUDIO_MAGIC {
-            crate::audio::play(&buf[start..end]);
+            crate::audio::play(header.flags.0, &buf[start..end]);
             continue;
         }
         if header.magic == CONTROL_MAGIC {
@@ -1577,7 +1627,7 @@ fn dispatch_batch(
 
         DISPATCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Timed inside the decoder, by outcome - see the note there.
-        match decoder.decode(&buf[r.start..r.end], r.key) {
+        match decoder.decode_in(buf, r.start..r.end, r.key) {
             Ok(Some(f)) => {
                 // try_send, never send: a full slot means the display is
                 // behind, and blocking here would make the socket back up and
@@ -1796,14 +1846,14 @@ mod tests {
     }
 
     /// Out-of-range input clamps instead of being rejected or wrapping, matching
-    /// `StreamServer.setBrightness` (`guard value >= 0, value <= 1`). A
+    /// `StreamServer.setBrightness`. A
     /// brightness key that walks off the end should stop at the end.
     #[test]
     fn brightness_clamps_rather_than_wrapping() {
         assert_eq!(set_image_brightness(-1.0), 0);
         assert_eq!(set_image_brightness(0.0), 0);
         assert_eq!(set_image_brightness(1.0), 1000);
-        assert_eq!(set_image_brightness(9.0), 1000);
+        assert_eq!(set_image_brightness(9.0), MAX_BRIGHTNESS_MILLI);
         // Not representable as a double, and not producible by a key press.
         // Clamping to full is the documented default rather than a guess.
         assert_eq!(set_image_brightness(f64::NAN), FULL_BRIGHTNESS_MILLI);
@@ -1873,6 +1923,29 @@ mod tests {
             buf.drain(..parsed.consumed);
         }
         (out, parsed.scan)
+    }
+
+    /// Whatever the sizes of the pieces, the bytes come out as they went in, with room behind them.
+    #[test]
+    fn inbox_keeps_every_byte() {
+        let all: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for (step, piece) in [(READ_CHUNK, 100_000), (1448, 11_000), (77_777, 1_000_000)] {
+            let mut inbox = Inbox::new(&all[..5]);
+            let (mut sent, mut got) = (5, Vec::new());
+            while got.len() < all.len() {
+                let n = step.min(all.len() - sent);
+                inbox.space()[..n].copy_from_slice(&all[sent..sent + n]);
+                inbox.came(n);
+                sent += n;
+                assert!(inbox.beyond().len() >= inbox.bytes().len() + crate::decoder::ROOM);
+                while inbox.bytes().len() >= piece || (sent == all.len() && !inbox.bytes().is_empty()) {
+                    let n = piece.min(inbox.bytes().len());
+                    got.extend_from_slice(&inbox.bytes()[..n]);
+                    inbox.used(n);
+                }
+            }
+            assert!(got == all);
+        }
     }
 
     /// Records arrive in order, with the right flags and timestamps, and the

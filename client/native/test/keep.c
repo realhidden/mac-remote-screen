@@ -32,6 +32,15 @@ void mrs_vmx_uyvy(const struct mrs_pic *p, uint8_t *o, int pitch, int x0, int x1
 }
 #endif
 
+#ifdef MRS_G3 /* planes for the Rage Pro */
+#define mrs_vmx_uyvy planes
+static void planes(const struct mrs_pic *p, uint8_t *o, int pitch, int x0, int x1, int yy)
+{
+	for (int j = yy >> 16; j * 16 < (yy & 0xffff); j++)
+		mrs_g3_planes(p, o, j, x0, x1);
+}
+#endif
+
 static double cpu(void)
 {
 	struct rusage u;
@@ -49,13 +58,21 @@ static int differ(const uint8_t *a, int sa, const uint8_t *b, int sb, int w, int
 	return r != 0;
 }
 
+static uint32_t sum(uint32_t r, const uint8_t *a, int s, int w, int h)
+{
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++)
+			r = (r ^ a[y * s + x]) * 0x01000193;
+	return r;
+}
+
 static int run(const char *name, int timing)
 {
 	static uint8_t mb[MBS], mb2[MBS], wr[MBS];
 	static uint32_t at[MBS];
 	const struct mrs_beam none = { 0 };
 	struct mrs_pic p, q, hold[2] = { { 0 } };
-	uint32_t holds[3] = { 0 }, seq = 0;
+	uint32_t holds[3] = { 0 }, seq = 0, crc = 0x811c9dc5;
 	uint8_t h[16], *buf = malloc(8 << 20), *mem[3], *ref;
 	int slot[2] = { 0, 1 }, spare = 2, n = 0, whole = 0, bad = 0;
 	void *d = mrs_av_open(), *e = mrs_av_open();
@@ -67,15 +84,19 @@ static int run(const char *name, int timing)
 	for (int i = 0; i < 3; i++)
 		if (posix_memalign((void **)&mem[i], 32, MBS * 512))
 			return 1;
+	memset(ref, 0, MBS * 512);
+	for (int i = 0; i < 3; i++)
+		memset(mem[i], 0, MBS * 512);
 	while (fread(h, 1, 16, f) == 16) {
 		int len = h[4] << 24 | h[5] << 16 | h[6] << 8 | h[7], first = n == 0, r, w, t;
 		struct mrs_beam b = { n ? mem[spare] : NULL, at, seq + 1, wr, holds[spare], n };
 
-		if (fread(buf, 1, len, f) != (size_t)len)
+		if (len > (8 << 20) - MRS_ROOM || fread(buf, 1, len, f) != (size_t)len)
 			break;
 		memset(wr, 0, n);
-		r = mrs_av_decode(d, buf, len, &p, mb, MBS, &b);
-		if (!timing && mrs_av_decode(e, buf, len, &q, mb2, MBS, &none) != r)
+		memset(buf + len, 0x55, 64); /* read in place; e copies it */
+		r = mrs_av_decode(d, buf, len, (8 << 20) - len, &p, mb, MBS, &b);
+		if (!timing && mrs_av_decode(e, buf, len, 0, &q, mb2, MBS, &none) != r)
 			bad++;
 		if (r <= 0) {
 			holds[spare] = 0;
@@ -92,11 +113,12 @@ static int run(const char *name, int timing)
 		}
 		whole += t;
 		if (!t)
-			mrs_vmx_uyvy(&p, mem[spare], w * 32, 0, w, p.h);
+			mrs_vmx_uyvy(&p, mem[spare], w * 32, 0, w, n / w * 16); /* whole macroblocks, as av.c */
 		if (!timing) {
-			mrs_vmx_uyvy(&q, ref, w * 32, 0, w, p.h);
+			crc = sum(sum(sum(crc, p.y, p.sy, p.w, p.h), p.cb, p.sc, p.w / 2, p.h / 2), p.cr, p.sc, p.w / 2, p.h / 2);
+			mrs_vmx_uyvy(&q, ref, w * 32, 0, w, n / w * 16);
 			bad += differ(p.y, p.sy, q.y, q.sy, p.w, p.h) || differ(p.cb, p.sc, q.cb, q.sc, p.w / 2, p.h / 2) ||
-			    differ(p.cr, p.sc, q.cr, q.sc, p.w / 2, p.h / 2) || differ(ref, w * 32, mem[spare], w * 32, p.w * 2, p.h);
+			    differ(p.cr, p.sc, q.cr, q.sc, p.w / 2, p.h / 2) || memcmp(ref, mem[spare], n * 512);
 			mrs_av_unref(q.ref);
 		}
 		/* As the display does: a buffer goes on the panel, and pictures are held for a while. */
@@ -113,7 +135,7 @@ static int run(const char *name, int timing)
 	if (timing)
 		printf("%-24s %4u pictures: %.1f ms each\n", name, seq, (cpu() - t0) / seq);
 	else
-		printf("%-24s %4u pictures: %d written on the way, %d wrong\n", name, seq, whole, bad);
+		printf("%-24s %4u pictures: %d written on the way, %d wrong, sum %08x\n", name, seq, whole, bad, crc);
 	return bad != 0 || seq < 2;
 }
 
@@ -121,6 +143,9 @@ int main(int argc, char **argv)
 {
 	int timing = argc > 1 && strcmp(argv[1], "-t") == 0, r = 0;
 
+#ifdef MRS_G3
+	mrs_g3_burst = getenv("BURST") != NULL;
+#endif
 	if (!mrs_has_altivec())
 		return 1;
 	for (int i = 1 + timing; i < argc; i++)

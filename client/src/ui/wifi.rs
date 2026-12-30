@@ -34,6 +34,18 @@ pub struct WifiSnapshot {
     pub scanning: bool,
     /// Last problem, shown under the list.
     pub error: Option<String>,
+    /// The network last chosen here did not let us in. Stays until the next try, unlike `error`.
+    pub refused: Option<String>,
+}
+
+impl WifiSnapshot {
+    /// Apple's first AirPort card (802.11b, wi) and its Cisco relative: WEP is all they know. They list a
+    /// WPA network as "WEP", and wpa_supplicant claims WPA for them, so a join would only wait forever.
+    pub fn no_wpa(&self) -> bool {
+        self.iface.as_deref().is_some_and(|i| {
+            ["wi", "an"].iter().any(|p| i.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+        })
+    }
 }
 
 fn lock(s: &Mutex<WifiSnapshot>) -> std::sync::MutexGuard<'_, WifiSnapshot> {
@@ -62,6 +74,8 @@ pub struct Wifi {
 }
 
 const STATUS_EVERY: Duration = Duration::from_secs(2);
+/// wpa_supplicant itself tries forever, with a wrong password too.
+const JOIN_FOR: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 45 });
 
 impl Wifi {
     pub fn start(mut backend: Box<dyn Backend>) -> Wifi {
@@ -71,6 +85,7 @@ impl Wifi {
         let s = Arc::clone(&shared);
         std::thread::spawn(move || {
             let mut next_status = Instant::now();
+            let mut joining: Option<(Instant, String, bool)> = None;
             loop {
                 let wait = next_status.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(wait) {
@@ -89,7 +104,12 @@ impl Wifi {
                         }
                     }
                     Ok(Cmd::Connect { ssid, psk }) => {
-                        lock(&s).state = LinkState::Connecting(ssid.clone());
+                        {
+                            let mut g = lock(&s);
+                            g.state = LinkState::Connecting(ssid.clone());
+                            g.refused = None;
+                        }
+                        joining = Some((Instant::now(), ssid.clone(), psk.is_some()));
                         let r = backend.connect(&ssid, psk.as_deref());
                         let mut g = lock(&s);
                         match r {
@@ -97,6 +117,7 @@ impl Wifi {
                             Err(e) => {
                                 g.error = Some(e);
                                 g.state = LinkState::Disconnected;
+                                joining = None;
                             }
                         }
                         next_status = Instant::now() + Duration::from_millis(500);
@@ -122,6 +143,23 @@ impl Wifi {
                         }
                         let st = backend.status();
                         let mut g = lock(&s);
+                        if let LinkState::Connected { ssid, .. } = &st {
+                            g.refused = None;
+                            // Right after the choice it can still be the network before.
+                            if joining.as_ref().is_some_and(|j| j.1 == *ssid) {
+                                joining = None;
+                            }
+                        } else if joining.as_ref().is_some_and(|j| j.0.elapsed() > JOIN_FOR) {
+                            let (_, ssid, psk) = joining.take().unwrap();
+                            let ssid: String = ssid.chars().take(16).collect();
+                            g.refused = Some(format!("Cannot join {ssid}. {}", if psk { "Wrong password?" } else { "Too far?" }));
+                            g.state = LinkState::Disconnected;
+                        }
+                        if g.refused.is_some() {
+                            // It goes on trying, which is no news.
+                            next_status = Instant::now() + STATUS_EVERY;
+                            continue;
+                        }
                         // Do not let a stale poll overwrite "connecting" before
                         // the supplicant has moved on from the old state.
                         let keep = matches!(g.state, LinkState::Connecting(_))
@@ -496,19 +534,22 @@ impl Backend for WpaCli {
 // ---------------------------------------------------------------------------
 
 pub struct Mock {
+    pub iface: &'static str,
+    /// This network never lets us in.
+    pub shut: &'static str,
     state: LinkState,
     connect_at: Option<(Instant, String)>,
 }
 
 impl Mock {
     pub fn new() -> Self {
-        Mock { state: LinkState::Disconnected, connect_at: None }
+        Mock { iface: "wlan0", shut: "", state: LinkState::Disconnected, connect_at: None }
     }
 }
 
 impl Backend for Mock {
     fn iface(&mut self) -> Option<String> {
-        Some("wlan0".into())
+        Some(self.iface.into())
     }
 
     fn scan(&mut self, _force: bool) -> Result<Vec<Network>, String> {
@@ -538,7 +579,7 @@ impl Backend for Mock {
             psk_ok(p)?;
         }
         self.state = LinkState::Connecting(ssid.into());
-        self.connect_at = Some((Instant::now() + Duration::from_secs(2), ssid.into()));
+        self.connect_at = (ssid != self.shut).then(|| (Instant::now() + Duration::from_secs(2), ssid.into()));
         Ok(())
     }
 }

@@ -7,8 +7,8 @@ import ScreenCaptureKit
 
 /// Sound for a clone-mode screen: the Mac's output goes to the screen's speakers, the screen's
 /// microphone comes back as an input device. Only while the stream mirrors a real display - the
-/// same rule as keyboard and pointer. Wire format is raw s16le 48 kHz (stereo out, mono in),
-/// see common/src/lib.rs `audio`.
+/// same rule as keyboard and pointer. Wire format is s16le 48 kHz (stereo out, mono in),
+/// see common/src/lib.rs `audio`; the sound going out may be compressed (`Adpcm`).
 public enum AudioWire {
     public static let magic: UInt8 = 0x41 // 'A'
     public static let format = "s16le48000"
@@ -16,12 +16,15 @@ public enum AudioWire {
     /// Largest payload either side sends or accepts.
     public static let maxPayload = 4096
 
-    /// One audio record: audio header (flags 0, ts 0, length) + PCM.
-    public static func record(_ pcm: [UInt8]) -> [UInt8] {
+    /// In a record's flags: compressed.
+    public static let flagAdpcm: UInt8 = 0x01
+
+    /// One audio record: audio header (flags, ts 0, length) + PCM.
+    public static func record(_ pcm: [UInt8], flags: UInt8 = 0) -> [UInt8] {
         var out = [UInt8]()
         out.reserveCapacity(Wire.frameHeaderLen + pcm.count)
         out.append(magic)
-        out.append(0)
+        out.append(flags)
         appendBE32(0, to: &out)
         appendBE32(UInt32(pcm.count), to: &out)
         out += pcm
@@ -33,6 +36,84 @@ public enum AudioWire {
         stride(from: 0, to: pcm.count, by: maxPayload).map {
             record(Array(pcm[$0..<min($0 + maxPayload, pcm.count)]))
         }
+    }
+
+    /// Nothing anybody could hear: no sample further than one step from zero.
+    static func isSilent(_ pcm: [UInt8]) -> Bool {
+        stride(from: 0, to: pcm.count - 1, by: 2).allSatisfy {
+            (-1...1).contains(Int16(bitPattern: UInt16(pcm[$0]) | UInt16(pcm[$0 + 1]) << 8))
+        }
+    }
+}
+
+/// How the Mac's sound goes to one screen: not at all to a muted one, compressed to a slow CPU, for
+/// which the packets are more work than taking it apart, and compressed to any screen while the way
+/// there is tight, until that has been over for a while.
+public struct SoundChoice {
+    public enum Form { case none, pcm, adpcm }
+    static let tightFor = 30.0
+    /// What the screen says it has a use for, `Wire.sound...`: PCM until it says something else.
+    public var wanted = Wire.soundOn
+    private var lastTight = Date.distantPast
+
+    public init() {}
+
+    public mutating func form(slow: Bool, tight: Bool, now: Date = Date()) -> Form {
+        if tight { lastTight = now }
+        guard wanted & Wire.soundOn != 0 else { return .none }
+        let compress = slow || now.timeIntervalSince(lastTight) < Self.tightFor
+        return compress && wanted & Wire.soundAdpcm != 0 ? .adpcm : .pcm
+    }
+}
+
+/// Stereo sound at a quarter of the size: common/src/lib.rs `adpcm` says how and takes it apart.
+public struct Adpcm {
+    private static let step: [Int] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+        107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+        876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428,
+        4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350,
+        22385, 24623, 27086, 29794, 32767,
+    ]
+    private static let next = [-1, -1, -1, -1, 2, 4, 6, 8]
+    /// Left's and right's place in `step`, kept from one record to the next.
+    private var index = [0, 0]
+
+    public init() {}
+
+    /// The records for some PCM, each complete in itself.
+    public mutating func records(_ pcm: [UInt8]) -> [[UInt8]] {
+        var out: [[UInt8]] = []
+        for from in stride(from: 0, to: pcm.count, by: AudioWire.maxPayload) {
+            out.append(AudioWire.record(compress(pcm[from..<min(from + AudioWire.maxPayload, pcm.count)]), flags: AudioWire.flagAdpcm))
+        }
+        return out
+    }
+
+    private mutating func compress(_ pcm: ArraySlice<UInt8>) -> [UInt8] {
+        let frames = pcm.count / 4
+        guard frames > 0 else { return [] }
+        var out = [UInt8](repeating: 0, count: 8 + frames)
+        for c in 0..<2 {
+            func sample(_ f: Int) -> Int {
+                let at = pcm.startIndex + f * 4 + c * 2
+                return Int(Int16(bitPattern: UInt16(pcm[at]) | UInt16(pcm[at + 1]) << 8))
+            }
+            var value = sample(0), i = index[c]
+            out[c * 4] = UInt8(truncatingIfNeeded: value >> 8)
+            out[c * 4 + 1] = UInt8(truncatingIfNeeded: value)
+            out[c * 4 + 2] = UInt8(i)
+            for f in 0..<frames {
+                let step = Self.step[i], off = sample(f) - value
+                let code = min(7, abs(off) * 4 / step)
+                let d = ((2 * code + 1) * step) >> 3
+                value = max(-32768, min(32767, off < 0 ? value - d : value + d))
+                i = max(0, min(88, i + Self.next[code]))
+                out[8 + f] |= UInt8(off < 0 ? code | 8 : code) << (c * 4)
+            }
+            index[c] = i
+        }
+        return out
     }
 }
 
@@ -86,6 +167,7 @@ public final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegat
     private var stream: SCStream?
     private let onPCM: ([UInt8]) -> Void
     private let queue = DispatchQueue(label: "hu.hidden.mrs.audio")
+    private var silent = 0 // bytes in a row, on `queue`
 
     public init(onPCM: @escaping ([UInt8]) -> Void) {
         self.onPCM = onPCM
@@ -126,7 +208,9 @@ public final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegat
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                        of type: SCStreamOutputType) {
         guard type == .audio, sampleBuffer.isValid, let pcm = pcm16Stereo(from: sampleBuffer) else { return }
-        onPCM(pcm)
+        silent = AudioWire.isSilent(pcm) ? silent + pcm.count : 0
+        // Half a second of silence, then nothing: 1.5 Mbit/s for no sound, and 130 packets a second.
+        if silent <= AudioWire.rate * 2 { onPCM(pcm) }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {

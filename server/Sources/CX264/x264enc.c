@@ -31,6 +31,7 @@ struct mrs_x264 {
 	x264_t *x;
 	x264_param_t p;
 	int64_t n;
+	int full;	/* the bitrate it was opened with */
 	os_workgroup_interval_t group;	/* NULL: does without */
 	pthread_t thread;
 	dispatch_semaphore_t go, done;
@@ -116,16 +117,22 @@ run(void *v)
 	return NULL;
 }
 
-/* A slice for each fast core, up to 8: the screen does not mind how many. */
+/*
+ * A slice for each fast core, up to 8, but none smaller than 900 macroblocks: every edge between two costs the screen
+ * time and the picture quality, and a small one is encoded in 3 ms by two.
+ */
 static int
-slices(void)
+slices(int w, int h)
 {
 	int n = 0;
 	size_t len = sizeof n;
 
 	if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &len, NULL, 0) != 0)
 		sysctlbyname("hw.physicalcpu", &n, &len, NULL, 0);
-	return n < 2 ? 2 : n > 8 ? 8 : n;
+	n = n > 8 ? 8 : n;
+	if (n > w * h / 256 / 900)
+		n = w * h / 256 / 900;
+	return n < 2 ? 2 : n;
 }
 
 static void
@@ -138,10 +145,16 @@ release(mrs_x264 *e)
 	free(e);
 }
 
-/* The quality is fixed, the bitrate only a limit: a still screen is sharp at once. */
+/*
+ * The quality is fixed, the bitrate only a limit: a still screen is sharp at once. A bitrate below the one it was opened with
+ * means the screen cannot keep up (StreamPace): then up to 3 steps coarser, 7% more pictures on an iMac G3.
+ */
 static void
-limit(x264_param_t *p, int bitrate)
+limit(x264_param_t *p, int bitrate, int full)
 {
+	double less = 1 - (double)bitrate / full;
+
+	p->rc.f_rf_constant = 20 + (less > .45 ? 3 : less / .15);
 	p->rc.i_vbv_max_bitrate = bitrate / 1000;
 	p->rc.i_vbv_buffer_size = bitrate / 1000 / 4; /* a quarter of a second */
 }
@@ -160,7 +173,7 @@ mrs_x264_open(int width, int height, int fps, int bitrate)
 	p->i_fps_num = fps;
 	p->i_fps_den = 1;
 	p->b_vfr_input = 0;
-	p->i_threads = slices(); /* of one picture, so none waits for the next */
+	p->i_threads = slices(width, height); /* of one picture, so none waits for the next */
 	p->b_sliced_threads = 1;
 	p->i_keyint_max = X264_KEYINT_MAX_INFINITE;
 	p->i_scenecut_threshold = 0;
@@ -177,8 +190,8 @@ mrs_x264_open(int width, int height, int fps, int bitrate)
 	p->b_repeat_headers = 1;
 	p->b_annexb = 1;
 	p->rc.i_rc_method = X264_RC_CRF;
-	p->rc.f_rf_constant = 20;
-	limit(p, bitrate);
+	e->full = bitrate;
+	limit(p, bitrate, e->full);
 	e->group = AudioWorkIntervalCreate("mrs.x264", OS_CLOCK_MACH_ABSOLUTE_TIME, NULL);
 	e->go = dispatch_semaphore_create(0);
 	e->done = dispatch_semaphore_create(0);
@@ -199,7 +212,7 @@ mrs_x264_open(int width, int height, int fps, int bitrate)
 void
 mrs_x264_bitrate(mrs_x264 *e, int bitrate)
 {
-	limit(&e->p, bitrate);
+	limit(&e->p, bitrate, e->full);
 	x264_encoder_reconfig(e->x, &e->p);
 }
 

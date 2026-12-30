@@ -39,6 +39,12 @@ NET=$(dirname "$STICK")
 if [ -f "$NET/netroot32.xz" ]; then
     mkdir -p "$APP/Contents/Resources/netboot"
     for f in netboot.efi netbsd.xz netbsd32.xz netroot.xz netroot32.xz; do cp "$NET/$f" "$APP/Contents/Resources/netboot/"; done
+    # An iMac G3 loads these from its Open Firmware prompt.
+    if [ -f "$NET/netbsd-g3.gz" ]; then
+        cp "$NET/ofwboot.xcf" "$NET/netbsd-g3.gz" ../image/netbsd/storm/macppc/mrsnet.fth "$APP/Contents/Resources/netboot/"
+    else
+        echo "note: no netbsd-g3.gz in $NET; an iMac G3 will not be able to start from the app"
+    fi
 else
     echo "note: nothing to start over the network in $NET"
 fi
@@ -53,7 +59,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleName</key><string>MacRemoteScreen</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>${MRS_VERSION:-0.4.2}</string>
+    <key>CFBundleShortVersionString</key><string>${MRS_VERSION:-0.4.3}</string>
     <key>CFBundleVersion</key><string>4</string>
     <key>MRSBuildDate</key><string>$BUILT</string>
     <key>MRSCommit</key><string>$COMMIT</string>
