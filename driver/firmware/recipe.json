@@ -1,6 +1,6 @@
 {
  "sources": {
-  "wl": {"url": "https://sources.openwrt.org/broadcom-wl-5.100.138.tar.bz2", "sha256": "f1e7067aac5b62b67b8b6e4c517990277804339ac16065eb13c731ff909ae46f", "owner": "Broadcom"},
+  "wl": {"url": "https://mirror2.openwrt.org/sources/broadcom-wl-5.100.138.tar.bz2", "sha256": "f1e7067aac5b62b67b8b6e4c517990277804339ac16065eb13c731ff909ae46f", "owner": "Broadcom"},
   "sta": {"url": "https://deb.debian.org/debian/pool/non-free/b/broadcom-sta/broadcom-sta_6.30.223.271.orig.tar.xz", "sha256": "8b539f173ab7092d34307b6306e22c6380df025a7f2483937374492a7aedb2dc", "owner": "Broadcom"},
   "bwi": {"url": "http://leaf.dragonflybsd.org/~sephe/bwi/v3.tbz", "sha256": "9d7bfe981ad203f6b786c7bd8c7698bade947cb99b2e2472f00b61638a40b5c8", "owner": "Broadcom"},
   "kext1": {"url": "https://updates.cdn-apple.com/2019/cert/041-90765-20191011-837e856d-b522-4865-b64c-641048ed77c4/macOSUpdCombo10.12.6.dmg", "range": "699186570-703316225", "sha256": "d9431f0fa8a2b5d2a31037cfe12c4f0abcb0a597739d925a0b8c834ddb6cb647", "owner": "Apple"},
